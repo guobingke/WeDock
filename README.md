@@ -9,12 +9,18 @@
 </p>
 
 <p align="center">
-  <strong>v1.0.4（测试版）</strong> · Windows 11 x64 · MIT License
+  <strong>v1.0.4 正式版</strong> · Windows 11 x64 · MIT License
 </p>
 
 ---
 
 WeDock 将同一桌面中已登录的微信主窗口收拢到带侧栏的原生窗口内，提供账号切换、排序、未读提醒、备注标识与安全退出恢复。它只整理窗口，不提供多开或代登录。更新源为 [guobingke/WeDock Releases](https://github.com/guobingke/WeDock/releases)，默认关闭自动检查。
+
+## 下载与升级
+
+- **首次使用**：[下载 Windows x64 便携包](https://github.com/guobingke/WeDock/releases/download/v1.0.4/WeDock-v1.0.4-windows-x64.zip)，解压到可写目录，运行 `WeDock.exe`。
+- **从旧版升级**：从托盘退出 WeDock，备份同目录的 `WeDock.json`，然后用[新版 WeDock.exe](https://github.com/guobingke/WeDock/releases/download/v1.0.4/WeDock.exe) 替换旧程序。无需退出微信。
+- [版本说明与 SHA-256 校验文件](https://github.com/guobingke/WeDock/releases/tag/v1.0.4)
 
 ## 界面预览
 
