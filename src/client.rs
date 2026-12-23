@@ -849,16 +849,20 @@ impl Client {
         self.failed = Some(msg);
         Err(msg)
     }
+    // A stale binding only needs local cleanup. Never hide or reparent a
+    // live child whose message loop is already known to be blocked.
+    pub unsafe fn can_detach(&self) -> bool {
+        self.embedded.is_none() || !self.valid() || IsHungAppWindow(self.hwnd) == 0
+    }
+
     pub unsafe fn detach(&mut self) -> bool {
         let Some(e) = &self.embedded else { return true };
         let pause = badge::pause_guard(badge::PAUSE_WAIT_TIMEOUT);
-        if !pause.is_drained() {
+        if !pause.is_drained() || !self.can_detach() {
             return false;
         }
         if self.valid() {
-            if IsHungAppWindow(self.hwnd) == 0 {
-                PostMessageW(self.hwnd, WM_CANCELMODE, 0, 0);
-            }
+            PostMessageW(self.hwnd, WM_CANCELMODE, 0, 0);
             ShowWindow(e.pane, SW_HIDE);
             SetParent(self.hwnd, null_mut());
             // 有外部窗口仍在容器内时，绝不能销毁容器或离屏 surface（避免误杀 owned 弹窗）。
@@ -1252,22 +1256,19 @@ impl Client {
         }
     }
     pub unsafe fn activate(&mut self) {
-        if !self.valid() {
+        if IsHungAppWindow(self.hwnd) != 0 || !self.valid() {
             return;
         }
         self.acknowledge();
         if IsIconic(self.hwnd) != 0 || (self.embedded.is_some() && IsZoomed(self.hwnd) != 0) {
-            ShowWindow(self.hwnd, SW_RESTORE);
+            ShowWindowAsync(self.hwnd, SW_RESTORE);
         }
         if self.embedded.is_none() {
             SetForegroundWindow(self.hwnd);
             return;
         }
-        if IsHungAppWindow(self.hwnd) != 0 {
-            return;
-        }
         if IsWindowVisible(self.hwnd) == 0 {
-            ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+            ShowWindowAsync(self.hwnd, SW_SHOWNOACTIVATE);
         }
         self.focus_embedded();
         PostMessageW(self.hwnd, WM_NCACTIVATE, 1, 0);

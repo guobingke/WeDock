@@ -2583,13 +2583,18 @@ impl App {
 
     unsafe fn release(&mut self) -> bool {
         client::cancel_focus_unread();
+        // Check every client first: a stalled B must not leave A half-released.
+        if self.clients.iter().any(|c| !c.can_detach()) {
+            self.show_toast("微信暂时无响应，已取消退出，请稍后重试");
+            return false;
+        }
         let mut ok = true;
         for c in &mut self.clients {
             ok &= c.detach();
         }
         if !ok {
             self.refresh_list();
-            self.show(None);
+            self.layout();
             self.show_toast("有窗口尚未恢复，已取消退出。请等应用响应后重试");
         }
         ok
@@ -3517,6 +3522,16 @@ impl App {
 }
 
 // 在释放 APP 可变借用后执行弹窗，彻底避免重入期间丢事件，并在弹窗返回后按稳定 ID 再次验证目标。
+// GetMessage removes WM_QUIT even inside a nested dialog loop. Forward
+// the original exit code so the outer loop can still terminate.
+unsafe fn modal_message(msg: &mut MSG) -> bool {
+    let status = GetMessageW(msg, null_mut(), 0, 0);
+    if status == 0 {
+        PostQuitMessage(msg.wParam as i32);
+    }
+    status > 0
+}
+
 unsafe fn run_pending_modal(host: HWND) {
     let extracted = APP.with(|cell| {
         let mut state = cell.try_borrow_mut().ok()?;
@@ -3525,6 +3540,7 @@ unsafe fn run_pending_modal(host: HWND) {
             return None;
         }
         let modal = app.pending_modal.take()?;
+        client::cancel_focus_unread();
         app.modal_open = true;
         client::set_pane_modal_open(true);
         let dark = app.dark;
@@ -4062,7 +4078,6 @@ unsafe fn run_pending_modal(host: HWND) {
                             }
                         }
                     });
-                    return;
                 }
             }
         }
@@ -4342,7 +4357,13 @@ unsafe extern "system" fn winproc(w: HWND, m: u32, wp: usize, lp: isize) -> isiz
                     PostMessageW(w, m, wp, lp);
                     Some(0)
                 }
-                WM_COMMAND if lp == 0 => {
+                // Native button notifications may re-enter during maximize/fit.
+                // Queue the intent, not a pointer to a potentially destroyed child.
+                WM_COMMAND if wp & 0xffff == ui::WIN_CLOSE => {
+                    PostMessageW(w, WM_CLOSE, 0, 0);
+                    Some(0)
+                }
+                WM_CLOSE | WM_COMMAND if lp == 0 => {
                     PostMessageW(w, m, wp, lp);
                     Some(0)
                 }
@@ -4350,7 +4371,7 @@ unsafe extern "system" fn winproc(w: HWND, m: u32, wp: usize, lp: isize) -> isiz
                     PostMessageW(w, m, wp, lp);
                     Some(0)
                 }
-                WM_CLOSE | WM_COMMAND | WM_ENDSESSION => Some(0),
+                WM_COMMAND | WM_ENDSESSION => Some(0),
                 _ => None,
             }
         }

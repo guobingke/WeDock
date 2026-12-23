@@ -305,7 +305,7 @@ pub unsafe fn show_confirm(
     SetForegroundWindow(dlg);
     SetFocus(dlg);
     let mut msg = MSG::default();
-    while !state.done && IsWindow(dlg) != 0 && GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+    while !state.done && IsWindow(dlg) != 0 && crate::modal_message(&mut msg) {
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
@@ -942,7 +942,7 @@ pub unsafe fn show_settings(
     SetForegroundWindow(dlg);
     SetFocus(dlg);
     let mut msg = MSG::default();
-    while !state.done && IsWindow(dlg) != 0 && GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+    while !state.done && IsWindow(dlg) != 0 && crate::modal_message(&mut msg) {
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
@@ -1371,7 +1371,7 @@ pub unsafe fn show_manage(
     SetForegroundWindow(dlg);
     SetFocus(dlg);
     let mut msg = MSG::default();
-    while !state.done && IsWindow(dlg) != 0 && GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+    while !state.done && IsWindow(dlg) != 0 && crate::modal_message(&mut msg) {
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
@@ -1711,7 +1711,7 @@ pub unsafe fn show_add(
     SetForegroundWindow(dlg);
     SetFocus(dlg);
     let mut msg = MSG::default();
-    while !state.done && IsWindow(dlg) != 0 && GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+    while !state.done && IsWindow(dlg) != 0 && crate::modal_message(&mut msg) {
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
@@ -1947,7 +1947,7 @@ pub unsafe fn show_shortcuts(host: HWND, dark: bool) -> bool {
     SetForegroundWindow(dlg);
     SetFocus(dlg);
     let mut msg = MSG::default();
-    while !state.done && IsWindow(dlg) != 0 && GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+    while !state.done && IsWindow(dlg) != 0 && crate::modal_message(&mut msg) {
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
