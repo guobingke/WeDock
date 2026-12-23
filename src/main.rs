@@ -643,7 +643,16 @@ impl App {
             .collect();
         self.save_window_rect();
         self.settings.remember(&self.clients);
-        let _ = self.settings.save();
+        if let Err(e) = self.settings.save() {
+            self.updating = false;
+            self.update_state = UpdateState::Error {
+                message: format!("配置保存失败，未执行更新：{e}"),
+                release_url: info.html_url.clone(),
+                retry_info: Some(info),
+            };
+            self.redraw_host();
+            return;
+        }
         if !self.release() {
             self.updating = false;
             self.update_state = UpdateState::Error {
@@ -663,7 +672,8 @@ impl App {
                     release_url: info.html_url.clone(),
                     retry_info: Some(info),
                 };
-                self.redraw_host();
+                self.refresh_list();
+                self.layout();
                 self.show_toast(e.to_string());
                 return;
             }
@@ -677,7 +687,8 @@ impl App {
                 release_url: info.html_url.clone(),
                 retry_info: Some(info),
             };
-            self.redraw_host();
+            self.refresh_list();
+            self.layout();
             self.show_toast(e.to_string());
             return;
         }
@@ -1084,10 +1095,12 @@ impl App {
         focused
     }
 
-    unsafe fn save(&mut self) {
+    unsafe fn save(&mut self) -> bool {
         if let Err(e) = self.settings.save() {
             self.show_toast(format!("配置保存失败，本次设置可能无法保留：{e}"));
+            return false;
         }
+        true
     }
 
     fn has_unknown_unread(&self) -> bool {
@@ -1633,6 +1646,11 @@ impl App {
             }
             if let Some(name) = self.settings.note_for(&c) {
                 c.note = name;
+            }
+            if let Some(profile) = self.settings.profile_for(&c) {
+                c.tone = profile.tone;
+                c.badge_mode = profile.resolved_mode();
+                c.avatar_path = profile.avatar_path;
             }
             let exact_reattach = reattach
                 .iter()
@@ -3706,7 +3724,7 @@ unsafe fn run_pending_modal(host: HWND) {
                             collapsed: false,
                             autostart: desktop::autostart(),
                             auto_attach: true,
-                            auto_check_update: true,
+                            auto_check_update: false,
                             current_version: updater::CURRENT_VERSION.to_owned(),
                             update: updater::UpdateView::Idle,
                             status: status_msg,
@@ -3822,27 +3840,31 @@ unsafe fn run_pending_modal(host: HWND) {
                 |dlg| ACTIVE_DLG.set(dlg),
                 &mut |act| match act {
                     dialogs::AddAction::Launch(kind) => {
-                        if let Err(e) = desktop::launch(host, kind) {
-                            APP.with(|cell| {
-                                if let Ok(mut s) = cell.try_borrow_mut() {
-                                    if let Some(app) = s.as_mut() {
-                                        app.show_toast(format!("无法启动{}：{e}", kind.label()));
-                                    }
-                                }
-                            });
-                            return (vec![], false);
-                        }
+                        let result = desktop::launch(ACTIVE_DLG.get(), kind);
                         APP.with(|cell| {
-                            if let Ok(mut s) = cell.try_borrow_mut() {
-                                if let Some(app) = s.as_mut() {
+                            let mut state = cell.borrow_mut();
+                            let Some(app) = state.as_mut() else {
+                                return (vec![], false);
+                            };
+                            match result {
+                                Ok(true) => {
                                     app.show_toast(format!(
                                         "正在启动{}，登录后可接入",
                                         kind.label()
                                     ));
+                                    return (vec![], true);
                                 }
+                                Err(e) => app.show_toast(format!("无法启动{}：{e}", kind.label())),
+                                Ok(false) => {}
                             }
-                        });
-                        (vec![], true)
+                            (
+                                app.manage_rows()
+                                    .into_iter()
+                                    .filter(|r| !r.embedded)
+                                    .collect(),
+                                false,
+                            )
+                        })
                     }
                     dialogs::AddAction::Refresh => APP.with(|cell| {
                         let Ok(mut s) = cell.try_borrow_mut() else {
@@ -3919,20 +3941,26 @@ unsafe fn run_pending_modal(host: HWND) {
                                     app.clients[idx].avatar_path = res.avatar_path.clone();
                                     let saved =
                                         identity::edit(&mut app.clients[idx], &mut app.settings);
-                                    if !app.clients[idx].ambiguous {
+                                    let write_failed = if !app.clients[idx].ambiguous {
                                         app.settings.remember(&app.clients);
-                                        app.save();
-                                    }
+                                        !app.save()
+                                    } else {
+                                        false
+                                    };
                                     if res.mode == desktop::BadgeMode::Account {
                                         app.clients[idx].avatar_probe_at = Some(Instant::now());
                                         app.probe_accounts();
                                     }
                                     app.refresh_list();
                                     app.layout();
+                                    if write_failed {
+                                        // Keep the persistence error visible instead of masking it.
+                                        return;
+                                    }
                                     app.show_toast(if saved {
                                         "账号备注与标识已应用"
                                     } else {
-                                        "已应用到当前窗口，暂未识别唯一昵称"
+                                        "备注已应用到当前微信窗口"
                                     });
                                 }
                             }
@@ -4467,9 +4495,9 @@ unsafe fn run() {
     let settings = Settings::load().unwrap_or_else(|e| {
         alert(
             null_mut(),
-            &format!("无法加载配置，暂时使用默认设置。\n{e}"),
+            &format!("无法加载配置，本次使用临时设置，不会覆盖原文件。请修复配置后重启。\n{e}"),
         );
-        Settings::default()
+        Settings::unsaved_defaults()
     });
     let module = GetModuleHandleW(null());
     let wc = WNDCLASSW {

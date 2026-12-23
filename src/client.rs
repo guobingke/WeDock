@@ -417,7 +417,7 @@ fn titles_and_paths() {
 }
 
 // 只查询程序路径和启动时间，不请求读取进程内存的权限。
-unsafe fn identity(kind: Kind, pid: u32) -> Option<(String, u64)> {
+pub(super) unsafe fn identity(kind: Kind, pid: u32) -> Option<(String, u64)> {
     let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
     if process.is_null() {
         return None;

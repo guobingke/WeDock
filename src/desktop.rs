@@ -54,10 +54,6 @@ impl AccountProfile {
     }
 }
 
-fn default_true() -> bool {
-    true
-}
-
 #[derive(Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -70,8 +66,9 @@ pub struct Settings {
     pub notes: BTreeMap<String, String>,
     pub profiles: BTreeMap<String, AccountProfile>,
     pub auto_attach_authorized: Option<bool>,
-    #[serde(default = "default_true")]
     pub auto_check_update: bool,
+    #[serde(skip)]
+    write_blocked: bool,
 }
 
 impl Default for Settings {
@@ -86,13 +83,29 @@ impl Default for Settings {
             notes: BTreeMap::new(),
             profiles: BTreeMap::new(),
             auto_attach_authorized: None,
-            auto_check_update: true,
+            auto_check_update: false,
+            write_blocked: false,
         }
     }
 }
 
 fn is_account_key(key: &str) -> bool {
     key.starts_with("wechat:account:")
+}
+
+fn live_process_key(key: &str, start_time: &impl Fn(u32) -> Option<u64>) -> bool {
+    let Some((pid, timestamp)) = key.split_once('-') else {
+        return false;
+    };
+    // Older releases appended the window handle to the process key.
+    let timestamp = timestamp.split('-').next().unwrap_or_default();
+    if timestamp.len() != 16 {
+        return false;
+    }
+    matches!(
+        (pid.parse::<u32>(), u64::from_str_radix(timestamp, 16)),
+        (Ok(pid), Ok(start)) if pid != 0 && start_time(pid) == Some(start)
+    )
 }
 
 fn file() -> io::Result<PathBuf> {
@@ -114,8 +127,22 @@ impl Settings {
             Err(err) => Err(err),
         }
     }
+    pub fn unsaved_defaults() -> Self {
+        Self {
+            write_blocked: true,
+            ..Self::default()
+        }
+    }
     pub fn save(&self) -> io::Result<()> {
-        let path = file()?;
+        self.save_to(&file()?)
+    }
+    fn save_to(&self, path: &std::path::Path) -> io::Result<()> {
+        if self.write_blocked {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "原配置未能加载，已暂停写入，请修复配置后重启。",
+            ));
+        }
         let temp = path.with_extension("json.tmp");
         fs::write(&temp, serde_json::to_vec_pretty(self)?)?;
         fs::rename(temp, path)
@@ -130,14 +157,13 @@ impl Settings {
         }
     }
     pub fn set_profile(&mut self, c: &client::Client, profile: AccountProfile) {
-        // 仅对跨重启稳定的账号键持久化标识偏好；无稳定账号身份时仅保持当前窗口临时内存绑定。
-        if let Some(account) = &c.account {
-            self.profiles.insert(account.clone(), profile);
-        }
+        let key = c.account.as_ref().unwrap_or(&c.key);
+        self.profiles.insert(key.clone(), profile);
     }
     pub fn profile_for(&self, c: &client::Client) -> Option<AccountProfile> {
-        let account = c.account.as_deref()?;
-        self.profiles.get(account).cloned()
+        self.profiles
+            .get(c.account.as_ref().unwrap_or(&c.key))
+            .cloned()
     }
     pub fn note_for(&self, c: &client::Client) -> Option<String> {
         if let Some(account) = &c.account {
@@ -161,6 +187,16 @@ impl Settings {
             .filter(|n| !n.is_empty())
     }
     pub fn remember(&mut self, clients: &[client::Client]) {
+        self.remember_with(clients, |pid| {
+            // Only query the image path and creation time of missing windows.
+            unsafe { client::identity(Kind::WeChat, pid) }.map(|(_, start)| start)
+        });
+    }
+    fn remember_with(
+        &mut self,
+        clients: &[client::Client],
+        start_time: impl Fn(u32) -> Option<u64>,
+    ) {
         if clients.is_empty() {
             return;
         }
@@ -180,8 +216,18 @@ impl Settings {
                 next.push((key, c.note.clone()));
             }
         }
-        // 保留暂时关闭/离线的稳定账号键顺序，避免重启微信后顺序丢失。
-        for (key, note) in &self.order {
+        // A detached WeChat window can disappear into its own tray without exiting.
+        // Preserve live process keys before filling spare slots with legacy names.
+        let missing = self.order.iter().take(64);
+        for (key, note) in missing.clone().filter(|(k, _)| !is_account_key(k)) {
+            if next.len() >= 64 {
+                break;
+            }
+            if !next.iter().any(|(k, _)| k == key) && live_process_key(key, &start_time) {
+                next.push((key.clone(), note.clone()));
+            }
+        }
+        for (key, note) in missing {
             if next.len() >= 64 {
                 break;
             }
@@ -191,6 +237,8 @@ impl Settings {
             }
         }
         self.order = next;
+        self.profiles
+            .retain(|k, _| is_account_key(k) || self.order.iter().any(|(key, _)| key == k));
     }
     pub fn rank(&self, c: &client::Client) -> usize {
         if c.ambiguous {
@@ -334,7 +382,16 @@ unsafe fn installed_path() -> Option<PathBuf> {
     })
 }
 
-pub unsafe fn launch(host: HWND, kind: Kind) -> io::Result<()> {
+fn dialog_failure(code: u32) -> io::Result<bool> {
+    if code == 0 {
+        return Ok(false);
+    }
+    Err(io::Error::other(format!(
+        "无法选择微信主程序（错误 {code:#x}）"
+    )))
+}
+
+pub unsafe fn launch(host: HWND, kind: Kind) -> io::Result<bool> {
     let mut path = installed_path();
     if path.is_none() {
         let mut buf = [0u16; 1024];
@@ -351,7 +408,7 @@ pub unsafe fn launch(host: HWND, kind: Kind) -> io::Result<()> {
             ..Default::default()
         };
         if GetOpenFileNameW(&mut ofn) == 0 {
-            return Ok(());
+            return dialog_failure(CommDlgExtendedError());
         }
         let len = buf.iter().position(|&x| x == 0).unwrap_or(buf.len());
         path = Some(PathBuf::from(String::from_utf16_lossy(&buf[..len])));
@@ -363,7 +420,7 @@ pub unsafe fn launch(host: HWND, kind: Kind) -> io::Result<()> {
     std::process::Command::new(&path)
         .current_dir(path.parent().unwrap())
         .spawn()?;
-    Ok(())
+    Ok(true)
 }
 
 pub unsafe fn tray(
@@ -668,8 +725,10 @@ fn legacy_settings_json_preserves_long_notes_and_falls_back_unknown_theme() {
     }"#;
     let parsed: Settings = serde_json::from_str(raw).unwrap();
     assert!(parsed.collapsed);
-    assert!(parsed.auto_check_update);
-    assert!(Settings::default().auto_check_update);
+    assert!(!parsed.auto_check_update);
+    assert!(!Settings::default().auto_check_update);
+    let enabled: Settings = serde_json::from_str(r#"{"auto_check_update": true}"#).unwrap();
+    assert!(enabled.auto_check_update);
     assert_eq!(parsed.window, Some([100, 80, 1260, 850]));
     assert!(!matches!(parsed.theme, LIGHT | DARK));
     assert_eq!(
@@ -721,3 +780,6 @@ fn auto_attach_enabled_defaults_true_and_respects_explicit_false() {
     let disabled: Settings = serde_json::from_str(r#"{"auto_attach_authorized": false}"#).unwrap();
     assert!(!disabled.auto_attach_enabled());
 }
+
+#[cfg(test)]
+mod recovery_tests;
