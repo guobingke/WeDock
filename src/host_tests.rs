@@ -2,6 +2,86 @@ use super::*;
 use updater::{CheckOutcome, ReleaseInfo, UpdateError, UpdateView, WorkerEvent};
 use windows_sys::Win32::System::StationsAndDesktops::*;
 
+#[test]
+fn passive_tray_events_never_request_foreground() {
+    for msg in [WM_MOUSEMOVE, WM_LBUTTONDOWN, WM_RBUTTONDOWN] {
+        assert!(!tray_requests_foreground(msg));
+    }
+    for msg in [WM_LBUTTONUP, WM_RBUTTONUP, WM_CONTEXTMENU] {
+        assert!(tray_requests_foreground(msg));
+    }
+}
+
+#[test]
+fn modal_loop_forwards_quit_to_the_outer_pump() {
+    std::thread::spawn(|| unsafe {
+        let mut msg = MSG::default();
+        PeekMessageW(&mut msg, null_mut(), 0, 0, PM_NOREMOVE);
+        PostQuitMessage(32);
+        assert!(!modal_message(&mut msg));
+        assert_ne!(PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE), 0);
+        assert_eq!((msg.message, msg.wParam), (WM_QUIT, 32));
+    })
+    .join()
+    .unwrap();
+}
+
+#[test]
+fn portrait_waits_for_switch_and_only_reads_selected_pane() {
+    let now = Instant::now();
+    let until = now + Duration::from_millis(SWITCH_QUIET_MS);
+    assert!(!portrait_visible(false, true, Some(until), now));
+    assert!(portrait_visible(false, true, Some(until), until));
+    assert!(!portrait_visible(false, false, None, now));
+    assert!(portrait_visible(true, false, Some(until), now));
+}
+
+#[test]
+fn covered_rail_is_not_a_read_receipt() {
+    use badge::{Badge::*, Observation::*};
+    let mut c = test_client(1);
+    for visual in [Dot, Count(1)] {
+        assert!(c.observe(Rail(visual)).0);
+        assert!(!c.observe(Tab(None)).0);
+        assert!(c.badge);
+        assert!(
+            !c.observe(Rail(visual)).1,
+            "switching back must not re-alert"
+        );
+        assert!(c.observe(Rail(None)).0);
+        assert!(!c.badge);
+    }
+    c.observe(Tab(Count(3)));
+    c.observe(Rail(Dot));
+    assert_eq!(c.badge_count, 0);
+    assert!(c.badge);
+    c.observe(Tab(Count(2)));
+    c.observe(Tab(None));
+    assert!(!c.badge);
+    c.observe(Rail(Count(2)));
+    c.observe(Rail(Dot));
+    assert_eq!(c.badge_count, 2);
+    c.observe(Rail(Dot));
+    assert_eq!(c.badge_count, 0);
+}
+
+#[test]
+fn transient_shell_flash_expires_without_clearing_a_badge() {
+    let mut c = test_client(1);
+    let now = Instant::now();
+    c.flash = Some(now);
+    assert!(!c.expire_flash(now));
+    c.set_badge(badge::Badge::Count(1));
+    c.pending = Some(now);
+    assert!(c.expire_flash(now + Duration::from_secs(31)));
+    assert!(c.flash.is_none() && c.badge && c.pending.is_some());
+    c.set_badge(badge::Badge::None);
+    c.flash = Some(now);
+    c.pending = Some(now);
+    assert!(c.expire_flash(now + Duration::from_secs(31)));
+    assert!(c.pending.is_none());
+}
+
 // Run the native host logic on a disposable desktop. No message pump, real
 // account discovery, network worker, installer, or persisted configuration.
 #[test]
@@ -66,12 +146,20 @@ unsafe fn focus_and_filter(app: &mut App) {
     assert!(app.tab_stops().contains(&Hit::HeroLink));
     app.activate_hit(Hit::Filter);
     assert!(app.only_unread && app.tab_stops().contains(&Hit::NoUnreadReset));
+    assert!(
+        !app.handle_keydown(VK_F2),
+        "empty filter must not edit a hidden account"
+    );
+    assert!(app.pending_modal.is_none());
     assert!(app.best_unread().is_none());
     app.activate_hit(Hit::NoUnreadReset);
     assert_eq!(app.visible_indices(), [0, 1]);
     app.focus = Hit::Fold;
     assert!(app.handle_keydown(VK_TAB));
     assert!(app.keyboard_focus);
+    assert!(app.handle_keydown(VK_F2));
+    assert!(matches!(app.pending_modal.take(),
+        Some(PendingModal::RenameAccount(id)) if Some(id) == app.active_id));
     assert!(app.handle_keydown(VK_ESCAPE));
     assert!(!app.keyboard_focus);
     app.activate_hit(Hit::Settings);

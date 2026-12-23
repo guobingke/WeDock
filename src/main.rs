@@ -87,6 +87,13 @@ fn profile_retry(attempts: u8) -> Duration {
     Duration::from_secs(2 << attempts.min(4))
 }
 
+fn tray_requests_foreground(message: u32) -> bool {
+    matches!(
+        message,
+        WM_LBUTTONUP | WM_RBUTTONUP | WM_CONTEXTMENU | WM_LBUTTONDBLCLK
+    )
+}
+
 fn profile_due(c: &Client, now: Instant, allow_screen: bool) -> bool {
     allow_screen
         && c.badge_mode == desktop::BadgeMode::Account
@@ -747,6 +754,14 @@ impl App {
             .collect()
     }
 
+    fn visible_note_target(&self) -> Option<u64> {
+        let id = self.focused_id.or(self.active_id)?;
+        self.clients
+            .iter()
+            .find(|c| c.id == id && (!self.only_unread || c.unread()))
+            .map(|c| c.id)
+    }
+
     fn current(&self) -> Option<&Client> {
         self.active_index().and_then(|i| self.clients.get(i))
     }
@@ -1004,6 +1019,23 @@ impl App {
     unsafe fn sync_render(&mut self) {
         self.ensure_active();
         let vis = self.visible_indices();
+        if self.only_unread && self.visible_note_target().is_none() {
+            self.focused_id = vis.first().map(|&i| self.clients[i].id);
+        }
+        // Filter changes and asynchronous badge updates can remove or move a row.
+        // Resolve keyboard focus by stable client id, not a stale list offset.
+        if self.keyboard_focus && matches!(self.focus, ui::Hit::Account(_)) {
+            let row = vis
+                .iter()
+                .position(|&i| self.focused_id == Some(self.clients[i].id))
+                .unwrap_or(0);
+            if let Some(&i) = vis.get(row) {
+                self.focused_id = Some(self.clients[i].id);
+                self.focus = ui::Hit::Account(row);
+            } else {
+                self.focus = ui::Hit::Filter;
+            }
+        }
         let layout = self.current_layout();
         self.scroll_y = self.scroll_y.clamp(0.0, layout.max_scroll);
         let visible_items: Vec<ui::ItemView> = vis
@@ -1248,6 +1280,7 @@ impl App {
                     && IsWindowVisible(self.host) != 0
                     && IsIconic(self.host) == 0
                     && !self.modal_open
+                    && !self.keyboard_focus
                     && GetForegroundWindow() == self.host
                 {
                     self.clients[i].activate();
@@ -1581,7 +1614,13 @@ impl App {
             {
                 SetForegroundWindow(self.host);
             }
-            self.clients[i].activate();
+            // Enter and Alt+Down switch panes but leave the sidebar usable
+            // until Escape or a click explicitly moves focus into the chat.
+            if self.keyboard_focus {
+                SetFocus(self.host);
+            } else {
+                self.clients[i].activate();
+            }
             // FIT_TIMER 在切号稳定后采集个人资料。不要覆盖在途请求或重置失败退避。
             self.schedule_fit_retry(true);
         }
@@ -2116,6 +2155,9 @@ impl App {
             }
             return;
         }
+        if self.modal_open {
+            return;
+        }
         if matches!(
             event,
             EVENT_SYSTEM_MOVESIZESTART | EVENT_OBJECT_LOCATIONCHANGE
@@ -2591,6 +2633,7 @@ impl App {
     }
 
     unsafe fn show(&mut self, target: Option<usize>) {
+        self.keyboard_focus = false;
         client::cancel_focus_unread();
         KillTimer(self.host, PARK_TIMER);
         if let Some(i) = target.filter(|&i| i < self.clients.len()) {
@@ -2750,7 +2793,7 @@ impl App {
             ui::MANAGE_WINDOWS => self.queue_modal(PendingModal::ManageDialog),
             ui::SHORTCUTS => self.queue_modal(PendingModal::ShortcutsDialog),
             ui::NOTE => {
-                if let Some(cid) = self.focused_id.or(self.active_id) {
+                if let Some(cid) = self.visible_note_target() {
                     self.queue_modal(PendingModal::RenameAccount(cid));
                 }
             }
@@ -2895,6 +2938,12 @@ impl App {
                 } else if let Some(&first) = stops.first() {
                     self.focus = first;
                 }
+                if let ui::Hit::Account(row) = self.focus {
+                    if let Some(&i) = self.visible_indices().get(row) {
+                        self.focused_id = Some(self.clients[i].id);
+                        self.ensure_visible_row(row);
+                    }
+                }
                 self.redraw_host();
                 true
             }
@@ -2945,7 +2994,7 @@ impl App {
                 true
             }
             VK_F2 => {
-                if let Some(cid) = self.focused_id.or(self.active_id) {
+                if let Some(cid) = self.visible_note_target() {
                     self.queue_modal(PendingModal::RenameAccount(cid));
                     return true;
                 }
@@ -2971,7 +3020,7 @@ impl App {
                 if self.keyboard_focus {
                     self.keyboard_focus = false;
                     self.redraw_host();
-                    self.focus_current_client(false);
+                    self.focus_current_client(true);
                     return true;
                 }
                 false
@@ -2989,6 +3038,41 @@ impl App {
 
     unsafe fn event(&mut self, m: u32, wp: usize, lp: isize) -> Option<isize> {
         let w = self.host;
+        if self.modal_open {
+            if matches!(
+                m,
+                client::NEXT_UNREAD_MISS
+                    | WM_LBUTTONDOWN
+                    | WM_LBUTTONUP
+                    | WM_LBUTTONDBLCLK
+                    | WM_RBUTTONUP
+                    | WM_KEYDOWN
+                    | WM_SYSKEYDOWN
+            ) || (m == desktop::TRAY && !tray_requests_foreground(lp as u32))
+            {
+                return Some(0);
+            }
+            if m == WM_TIMER && wp == notify::TRAY_INPUT {
+                self.native_click = notify::NativeClick::default();
+                return Some(0);
+            }
+            if matches!(m, WM_CLOSE | desktop::TRAY)
+                || (m == WM_COMMAND
+                    && matches!(
+                        wp & 0xffff,
+                        desktop::OPEN
+                            | desktop::OPEN_UNREAD
+                            | desktop::RESTORE_NORMAL
+                            | desktop::EXIT
+                    ))
+            {
+                let popup = GetLastActivePopup(w);
+                if popup != w && !popup.is_null() {
+                    SetForegroundWindow(popup);
+                }
+                return Some(0);
+            }
+        }
         match m {
             WM_COMMAND => self.command(wp & 0xffff, (wp >> 16) as u32),
             ui::SELECT => self.select_account(wp),
@@ -3266,6 +3350,16 @@ impl App {
                     }
                 }
                 if pressed == hit && hit != ui::Hit::None && hit != ui::Hit::Caption {
+                    // An explicit sidebar control click gives keyboard users a
+                    // way back from the embedded WeChat input queue.
+                    if matches!(
+                        hit,
+                        ui::Hit::Filter | ui::Hit::Fold | ui::Hit::NoUnreadReset
+                    ) {
+                        self.focus = hit;
+                        self.keyboard_focus = true;
+                        SetFocus(w);
+                    }
                     self.activate_hit(hit);
                 } else {
                     self.redraw_host();
