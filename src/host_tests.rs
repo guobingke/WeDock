@@ -1,0 +1,236 @@
+use super::*;
+use updater::{CheckOutcome, ReleaseInfo, UpdateError, UpdateView, WorkerEvent};
+use windows_sys::Win32::System::StationsAndDesktops::*;
+
+// Run the native host logic on a disposable desktop. No message pump, real
+// account discovery, network worker, installer, or persisted configuration.
+#[test]
+fn private_host_tracks_update_events_and_rail_focus() {
+    std::thread::spawn(|| unsafe {
+        let label = wide(&format!("WeDockState-{}", std::process::id()));
+        let desktop = CreateDesktopW(label.as_ptr(), null(), null(), 0, GENERIC_ALL, null());
+        assert!(!desktop.is_null());
+        let old = GetThreadDesktop(windows_sys::Win32::System::Threading::GetCurrentThreadId());
+        assert_ne!(SetThreadDesktop(desktop), 0);
+        let host = CreateWindowExW(
+            0,
+            w!("STATIC"),
+            null(),
+            WS_POPUP,
+            0,
+            0,
+            1200,
+            800,
+            null_mut(),
+            null_mut(),
+            GetModuleHandleW(null()),
+            null(),
+        );
+        assert!(!host.is_null());
+        let mut app = App::new(
+            host,
+            ui::Canvas::new().unwrap(),
+            Settings::default(),
+            Default::default(),
+        );
+        assert!(app.sampler.is_none());
+        focus_and_filter(&mut app);
+        check_notifications(&mut app);
+        download_events(&mut app);
+        if app.tray {
+            desktop::tray(host, NIM_DELETE, 0, false, app.pulse.icon());
+        }
+        drop(app);
+        RENDER.with(|r| *r.borrow_mut() = None);
+        DestroyWindow(host);
+        SetThreadDesktop(old);
+        CloseDesktop(desktop);
+    })
+    .join()
+    .unwrap();
+}
+
+unsafe fn focus_and_filter(app: &mut App) {
+    use ui::Hit;
+    assert!(app.tab_stops().contains(&Hit::HeroSecondary));
+    assert!(!app.tab_stops().contains(&Hit::HeroLink));
+    app.activate_hit(Hit::HeroPrimary);
+    assert!(matches!(
+        app.pending_modal.take(),
+        Some(PendingModal::AddDialog)
+    ));
+    app.clients = vec![test_client(1), test_client(2)];
+    app.active_id = Some(app.clients[1].id);
+    app.focused_id = app.active_id;
+    assert!(app.tab_stops().contains(&Hit::Account(1)));
+    assert!(app.tab_stops().contains(&Hit::HeroLink));
+    app.activate_hit(Hit::Filter);
+    assert!(app.only_unread && app.tab_stops().contains(&Hit::NoUnreadReset));
+    assert!(app.best_unread().is_none());
+    app.activate_hit(Hit::NoUnreadReset);
+    assert_eq!(app.visible_indices(), [0, 1]);
+    app.focus = Hit::Fold;
+    assert!(app.handle_keydown(VK_TAB));
+    assert!(app.keyboard_focus);
+    assert!(app.handle_keydown(VK_ESCAPE));
+    assert!(!app.keyboard_focus);
+    app.activate_hit(Hit::Settings);
+    assert!(matches!(
+        app.pending_modal.take(),
+        Some(PendingModal::SettingsDialog)
+    ));
+    app.clients.clear();
+    app.redraw_host();
+    assert!(app.current().is_none());
+}
+
+fn offer() -> ReleaseInfo {
+    ReleaseInfo {
+        tag: "v1.1.0".into(),
+        version: "1.1.0".into(),
+        html_url: "https://example.invalid/tag".into(),
+        body: String::new(),
+        download_url: String::new(),
+        asset_size: 1024,
+        sha256: None,
+    }
+}
+
+unsafe fn check_notifications(app: &mut App) {
+    let check = |a: &mut App, manual, result| {
+        a.update_state = UpdateState::Checking {
+            manual,
+            had_available: a.last_available.is_some(),
+        };
+        assert_eq!(matches!(a.update_view(), UpdateView::Checking), manual);
+        assert_eq!(a.has_available_update(), a.last_available.is_some());
+        a.update_tx
+            .send(WorkerEvent::CheckDone { manual, result })
+            .unwrap();
+        a.handle_update_events();
+    };
+    assert_eq!(app.current_release_url(), updater::DEFAULT_RELEASE_PAGE);
+    assert!(matches!(app.update_view(), UpdateView::Idle));
+    check(app, false, Err(UpdateError::Timeout));
+    assert!(!app.has_available_update());
+    check(app, true, Err(UpdateError::RateLimited));
+    assert!(matches!(
+        app.update_view(),
+        UpdateView::Error {
+            can_retry_download: false,
+            ..
+        }
+    ));
+    check(app, true, Ok(CheckOutcome::NotModified));
+    assert!(matches!(app.update_view(), UpdateView::UpToDate));
+    check(
+        app,
+        false,
+        Ok(CheckOutcome::UpdateAvailable {
+            info: offer(),
+            etag: Some("v2".into()),
+        }),
+    );
+    assert_eq!(app.update_etag.as_deref(), Some("v2"));
+    check(app, false, Ok(CheckOutcome::NotModified));
+    check(app, false, Err(UpdateError::Timeout));
+    assert!(matches!(app.update_view(), UpdateView::Available { .. }));
+    assert_eq!(app.current_release_url(), offer().html_url);
+    for manual in [false, true] {
+        check(
+            app,
+            manual,
+            Ok(CheckOutcome::UpToDate {
+                latest_tag: "v1.0.0".into(),
+                etag: Some("v3".into()),
+            }),
+        );
+        assert_eq!(matches!(app.update_view(), UpdateView::UpToDate), manual);
+        assert!(!app.has_available_update());
+        assert_eq!(app.update_etag.as_deref(), Some("v3"));
+    }
+}
+
+unsafe fn download_events(app: &mut App) {
+    app.update_state = UpdateState::Downloading {
+        info: offer(),
+        downloaded: 0,
+        total: 0,
+    };
+    let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    app.download_cancel = Some(cancel.clone());
+    app.cancel_update_download();
+    assert!(cancel.load(Ordering::Relaxed));
+    for (downloaded, total) in [(10, 70), (16, 0)] {
+        app.update_tx
+            .send(WorkerEvent::DownloadProgress { downloaded, total })
+            .unwrap();
+        app.handle_update_events();
+    }
+    assert!(matches!(
+        app.update_view(),
+        UpdateView::Downloading {
+            downloaded: 16,
+            total: 70,
+            ..
+        }
+    ));
+    for (error, retry) in [
+        (UpdateError::Cancelled, None),
+        (UpdateError::Timeout, Some(true)),
+        (UpdateError::ReadOnlyDir("test".into()), Some(false)),
+    ] {
+        app.update_tx
+            .send(WorkerEvent::DownloadDone {
+                info: offer(),
+                result: Err(error),
+            })
+            .unwrap();
+        app.handle_update_events();
+        assert!(app.download_cancel.is_none());
+        assert_eq!(app.current_release_url(), offer().html_url);
+        match app.update_view() {
+            UpdateView::Available { .. } => assert_eq!(retry, None),
+            UpdateView::Error {
+                can_retry_download, ..
+            } => assert_eq!(retry, Some(can_retry_download)),
+            _ => panic!("unexpected download state"),
+        }
+    }
+    // A modal window must defer applying the file. Never invoke the installer.
+    app.modal_open = true;
+    app.update_tx
+        .send(WorkerEvent::DownloadDone {
+            info: offer(),
+            result: Ok("not-installed".into()),
+        })
+        .unwrap();
+    app.handle_update_events();
+    assert!(matches!(app.update_view(), UpdateView::Applying { .. }));
+    assert!(app.pending_apply.take().is_some());
+}
+
+#[test]
+fn versions_sort_numeric_preview_segments_before_stable() {
+    let mut versions = [
+        "1.0.0",
+        "1.0.0-rc.3",
+        "1.0.0-rc.11",
+        "1.0.0-rc",
+        "1.0.0-rc.a",
+        "1.0.0-beta",
+    ]
+    .map(|s| updater::Version::parse(s).unwrap());
+    versions.sort();
+    assert_eq!(
+        versions.map(|v| v.normalized()),
+        [
+            "1.0.0-beta",
+            "1.0.0-rc",
+            "1.0.0-rc.3",
+            "1.0.0-rc.11",
+            "1.0.0-rc.a",
+            "1.0.0"
+        ]
+    );
+}

@@ -1,0 +1,43 @@
+#pragma code_page(65001)
+#include <windows.h>
+
+101 ICON "src/app.ico"
+
+1 VERSIONINFO
+FILEVERSION 1,0,0,0
+PRODUCTVERSION 1,0,0,0
+FILEFLAGSMASK 0x3fL
+FILEFLAGS 0x0L
+FILEOS VOS_NT_WINDOWS32
+FILETYPE VFT_APP
+FILESUBTYPE 0x0L
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904b0"
+        BEGIN
+            VALUE "CompanyName", "WeDock"
+            VALUE "FileDescription", "WeDock"
+            VALUE "FileVersion", "1.0.0.0"
+            VALUE "InternalName", "WeDock"
+            VALUE "OriginalFilename", "WeDock.exe"
+            VALUE "ProductName", "WeDock"
+            VALUE "ProductVersion", "1.0.0"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END
+
+102 DIALOGEX 0, 0, 220, 91
+STYLE DS_SETFONT | DS_MODALFRAME | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU
+CAPTION "修改备注"
+FONT 9, "Microsoft YaHei UI"
+BEGIN
+    LTEXT "窗口备注（留空恢复默认名称）", -1, 12, 10, 196, 12
+    EDITTEXT 103, 12, 26, 196, 18, ES_AUTOHSCROLL
+    DEFPUSHBUTTON "保存", IDOK, 100, 59, 50, 20
+    PUSHBUTTON "取消", IDCANCEL, 158, 59, 50, 20
+END

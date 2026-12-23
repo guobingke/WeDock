@@ -1,0 +1,1153 @@
+use super::*;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver};
+use std::sync::{Arc, Condvar, Mutex};
+use windows_sys::Win32::Storage::Xps::{PrintWindow, PW_CLIENTONLY};
+
+pub const READY: u32 = WM_APP + 2;
+pub const RESULT_READY: u32 = WM_APP + 14;
+pub const PAUSE_WAIT_TIMEOUT: Duration = Duration::from_millis(300);
+// 供 notify.rs 只读快查，由 PRINT_GATE 同步维护。
+pub static PAUSED: AtomicBool = AtomicBool::new(false);
+
+struct GateState {
+    paused: bool,
+    guard_depth: usize,
+    in_flight: usize,
+}
+
+impl GateState {
+    fn is_paused(&self) -> bool {
+        self.paused || self.guard_depth > 0
+    }
+}
+
+pub(crate) struct PrintGate {
+    state: Mutex<GateState>,
+    idle: Condvar,
+    flag: Option<&'static AtomicBool>,
+}
+
+pub(crate) struct PrintWindowGuard<'a>(&'a PrintGate);
+
+impl Drop for PrintWindowGuard<'_> {
+    fn drop(&mut self) {
+        let mut st = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.in_flight = st.in_flight.saturating_sub(1);
+        if st.in_flight == 0 {
+            self.0.idle.notify_all();
+        }
+    }
+}
+
+pub(crate) struct PauseGuard<'a> {
+    gate: &'a PrintGate,
+    drained: bool,
+}
+
+impl PauseGuard<'_> {
+    pub(crate) fn is_drained(&self) -> bool {
+        self.drained
+    }
+}
+
+thread_local! {
+    // 按 PrintGate 地址记录本线程重入深度，同线程嵌套 pause_guard 不重复等待超时。
+    static THREAD_PAUSE_DEPTHS: std::cell::RefCell<Vec<(usize, usize)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn enter_thread_pause(gate_key: usize) -> bool {
+    THREAD_PAUSE_DEPTHS.with(|depths| {
+        let mut list = depths.borrow_mut();
+        if let Some((_, count)) = list.iter_mut().find(|(k, _)| *k == gate_key) {
+            *count += 1;
+            false
+        } else {
+            list.push((gate_key, 1));
+            true
+        }
+    })
+}
+
+fn leave_thread_pause(gate_key: usize) {
+    THREAD_PAUSE_DEPTHS.with(|depths| {
+        let mut list = depths.borrow_mut();
+        if let Some(pos) = list.iter().position(|(k, _)| *k == gate_key) {
+            if list[pos].1 <= 1 {
+                list.swap_remove(pos);
+            } else {
+                list[pos].1 -= 1;
+            }
+        }
+    });
+}
+
+impl Drop for PauseGuard<'_> {
+    fn drop(&mut self) {
+        let mut st = self.gate.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.guard_depth = st.guard_depth.saturating_sub(1);
+        if let Some(flag) = self.gate.flag {
+            flag.store(st.is_paused(), Ordering::Release);
+        }
+        drop(st);
+        leave_thread_pause(self.gate as *const PrintGate as usize);
+    }
+}
+
+impl PrintGate {
+    #[cfg(test)]
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(GateState {
+                paused: false,
+                guard_depth: 0,
+                in_flight: 0,
+            }),
+            idle: Condvar::new(),
+            flag: None,
+        }
+    }
+
+    fn set_paused(&self, paused: bool) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.paused = paused;
+        if let Some(flag) = self.flag {
+            flag.store(st.is_paused(), Ordering::Release);
+        }
+    }
+
+    fn try_enter(&self) -> Option<PrintWindowGuard<'_>> {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.is_paused() {
+            return None;
+        }
+        st.in_flight += 1;
+        // 绝不持锁跨进程调用 PrintWindow，计数登记后立即放锁。
+        drop(st);
+        Some(PrintWindowGuard(self))
+    }
+
+    fn pause_guard(&self, timeout: Duration) -> PauseGuard<'_> {
+        let mut st = self.gate_lock();
+        st.guard_depth += 1;
+        if let Some(flag) = self.flag {
+            flag.store(true, Ordering::Release);
+        }
+        let is_outer = enter_thread_pause(self as *const Self as usize);
+        let drained = if st.in_flight == 0 || !is_outer {
+            st.in_flight == 0
+        } else {
+            match self
+                .idle
+                .wait_timeout_while(st, timeout, |s| s.in_flight > 0)
+            {
+                Ok((guard, _)) => guard.in_flight == 0,
+                Err(poisoned) => poisoned.into_inner().0.in_flight == 0,
+            }
+        };
+        PauseGuard {
+            gate: self,
+            drained,
+        }
+    }
+
+    fn gate_lock(&self) -> std::sync::MutexGuard<'_, GateState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+static PRINT_GATE: PrintGate = PrintGate {
+    state: Mutex::new(GateState {
+        paused: false,
+        guard_depth: 0,
+        in_flight: 0,
+    }),
+    idle: Condvar::new(),
+    flag: Some(&PAUSED),
+};
+
+pub(crate) fn set_paused(paused: bool) {
+    PRINT_GATE.set_paused(paused);
+}
+
+pub(crate) fn try_enter_print_window() -> Option<PrintWindowGuard<'static>> {
+    PRINT_GATE.try_enter()
+}
+
+pub(crate) fn pause_guard(timeout: Duration) -> PauseGuard<'static> {
+    PRINT_GATE.pause_guard(timeout)
+}
+
+pub struct SampleResult {
+    pub kind: Kind,
+    pub hwnd: usize,
+    pub pid: u32,
+    pub pane: usize,
+    pub generation: u64,
+    pub badge: Badge,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Badge {
+    None,
+    Dot,
+    Count(u32),
+}
+
+impl Badge {
+    pub fn from_lparam(lp: isize) -> Self {
+        if lp < 0 {
+            Self::Dot
+        } else if lp > 0 {
+            Self::Count(lp as u32)
+        } else {
+            Self::None
+        }
+    }
+}
+
+pub struct Request {
+    pub kind: Kind,
+    pub hwnd: usize,
+    pub pid: u32,
+    pub pane: usize,
+    pub generation: u64,
+    pub root: usize,
+    pub allow_full: bool,
+}
+
+impl Request {
+    unsafe fn current(&self) -> bool {
+        let (w, pane, root) = (self.hwnd as HWND, self.pane as HWND, self.root as HWND);
+        if GetParent(w) != pane || GetParent(pane) != root {
+            return false;
+        }
+        if !self.allow_full {
+            return true;
+        }
+        let dpi = GetDpiForWindow(w).clamp(96, 480) as i32;
+        let mut pt = POINT {
+            x: 40 * dpi / 96,
+            y: 80 * dpi / 96,
+        };
+        IsWindowVisible(pane) != 0
+            && IsIconic(root) == 0
+            && ClientToScreen(w, &mut pt) != 0
+            && ScreenToClient(root, &mut pt) != 0
+            && ChildWindowFromPointEx(root, pt, CWP_SKIPINVISIBLE) == pane
+    }
+}
+
+const TW: usize = 8;
+const TH: usize = 12;
+
+pub(crate) struct Templates {
+    items: Vec<(char, [f32; TW * TH], f32)>,
+}
+
+fn normalize_patch(raw: &[f32], w: usize, h: usize) -> [f32; TW * TH] {
+    let mut out = [0.0f32; TW * TH];
+    if w == 0 || h == 0 {
+        return out;
+    }
+    for ty in 0..TH {
+        let sy = (ty as f32 + 0.5) * h as f32 / TH as f32 - 0.5;
+        let y0 = sy.floor().clamp(0.0, (h - 1) as f32) as usize;
+        let y1 = (y0 + 1).min(h - 1);
+        let fy = (sy - y0 as f32).clamp(0.0, 1.0);
+        for tx in 0..TW {
+            let sx = (tx as f32 + 0.5) * w as f32 / TW as f32 - 0.5;
+            let x0 = sx.floor().clamp(0.0, (w - 1) as f32) as usize;
+            let x1 = (x0 + 1).min(w - 1);
+            let fx = (sx - x0 as f32).clamp(0.0, 1.0);
+            let v00 = raw[y0 * w + x0];
+            let v10 = raw[y0 * w + x1];
+            let v01 = raw[y1 * w + x0];
+            let v11 = raw[y1 * w + x1];
+            let top = v00 * (1.0 - fx) + v10 * fx;
+            let bot = v01 * (1.0 - fx) + v11 * fx;
+            out[ty * TW + tx] = top * (1.0 - fy) + bot * fy;
+        }
+    }
+    let mean = out.iter().sum::<f32>() / (TW * TH) as f32;
+    let mut norm = 0.0f32;
+    for v in &mut out {
+        *v -= mean;
+        norm += *v * *v;
+    }
+    let inv = if norm > 1e-6 { 1.0 / norm.sqrt() } else { 0.0 };
+    for v in &mut out {
+        *v *= inv;
+    }
+    out
+}
+
+impl Templates {
+    pub(crate) unsafe fn build() -> Self {
+        let mut items = Vec::new();
+        let dc = CreateCompatibleDC(null_mut());
+        if dc.is_null() {
+            return Self { items };
+        }
+        let (bw, bh) = (32i32, 32i32);
+        let info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: bw,
+                biHeight: -bh,
+                biPlanes: 1,
+                biBitCount: 32,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut ptr = null_mut();
+        let bmp = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut ptr, null_mut(), 0);
+        if bmp.is_null() {
+            DeleteDC(dc);
+            return Self { items };
+        }
+        let old_bmp = SelectObject(dc, bmp);
+        SetBkMode(dc, TRANSPARENT as i32);
+        SetTextColor(dc, 0x00ffffff);
+        for (face, height, weight) in [
+            (w!("Microsoft YaHei UI"), -12, 400),
+            (w!("Microsoft YaHei UI"), -12, 600),
+            (w!("Segoe UI"), -12, 400),
+            (w!("Segoe UI"), -12, 600),
+            (w!("Arial"), -11, 700),
+        ] {
+            let font = CreateFontW(height, 0, 0, 0, weight, 0, 0, 0, 1, 0, 0, 4, 0, face);
+            if font.is_null() {
+                continue;
+            }
+            let old_font = SelectObject(dc, font as _);
+            for ch in ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9', '+'] {
+                let buf = std::slice::from_raw_parts_mut(ptr.cast::<u32>(), (bw * bh) as usize);
+                buf.fill(0);
+                let mut r = RECT {
+                    left: 0,
+                    top: 0,
+                    right: bw,
+                    bottom: bh,
+                };
+                let u = [ch as u16];
+                DrawTextW(
+                    dc,
+                    u.as_ptr(),
+                    1,
+                    &mut r,
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+                );
+                GdiFlush();
+                let (mut x0, mut x1, mut y0, mut y1) = (bw as usize, 0usize, bh as usize, 0usize);
+                for y in 0..bh as usize {
+                    for x in 0..bw as usize {
+                        let b = (buf[y * bw as usize + x] & 0xff) as u8;
+                        if b > 30 {
+                            x0 = x0.min(x);
+                            x1 = x1.max(x);
+                            y0 = y0.min(y);
+                            y1 = y1.max(y);
+                        }
+                    }
+                }
+                if x1 >= x0 && y1 >= y0 {
+                    let (cw, ch_h) = (x1 - x0 + 1, y1 - y0 + 1);
+                    let mut raw = Vec::with_capacity(cw * ch_h);
+                    for y in y0..=y1 {
+                        for x in x0..=x1 {
+                            raw.push((buf[y * bw as usize + x] & 0xff) as f32 / 255.0);
+                        }
+                    }
+                    let aspect = cw as f32 / ch_h as f32;
+                    items.push((ch, normalize_patch(&raw, cw, ch_h), aspect));
+                }
+            }
+            SelectObject(dc, old_font);
+            DeleteObject(font as _);
+        }
+        SelectObject(dc, old_bmp);
+        DeleteObject(bmp);
+        DeleteDC(dc);
+        Self { items }
+    }
+
+    fn classify(&self, raw: &[f32], w: usize, h: usize) -> Option<(char, f32)> {
+        let patch = normalize_patch(raw, w, h);
+        let aspect = w as f32 / h.max(1) as f32;
+        let mut best: Option<(char, f32)> = None;
+        for &(ch, ref tmpl, t_aspect) in &self.items {
+            let dot: f32 = patch.iter().zip(tmpl.iter()).map(|(a, b)| a * b).sum();
+            let aspect_penalty = (aspect - t_aspect).abs() * 0.28;
+            let score = dot - aspect_penalty;
+            if best.is_none_or(|(_, s)| score > s) {
+                best = Some((ch, score));
+            }
+        }
+        best
+    }
+}
+
+#[derive(Default)]
+struct QueueState {
+    pending: Vec<Request>,
+    closed: bool,
+}
+
+impl QueueState {
+    // 只有从空队列变成有待处理请求时才需要唤醒采样线程。
+    fn push(&mut self, req: Request) -> bool {
+        let was_empty = self.pending.is_empty();
+        if let Some(slot) = self
+            .pending
+            .iter_mut()
+            .find(|r| r.hwnd == req.hwnd && r.pane == req.pane)
+        {
+            *slot = req;
+        } else {
+            self.pending.push(req);
+        }
+        was_empty
+    }
+
+    fn pop(&mut self) -> Option<Request> {
+        if self.pending.is_empty() {
+            None
+        } else {
+            Some(self.pending.remove(0))
+        }
+    }
+}
+
+pub struct Sender {
+    shared: Arc<(Mutex<QueueState>, Condvar)>,
+}
+
+impl Sender {
+    pub fn send(&self, req: Request) {
+        let (lock, cvar) = &*self.shared;
+        if let Ok(mut q) = lock.lock() {
+            if !q.closed && q.push(req) {
+                cvar.notify_one();
+            }
+        }
+    }
+}
+
+impl Drop for Sender {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.shared;
+        if let Ok(mut q) = lock.lock() {
+            q.closed = true;
+            cvar.notify_one();
+        }
+    }
+}
+
+pub fn worker(host: HWND) -> (Sender, Receiver<SampleResult>) {
+    let owner = host as usize;
+    let shared = Arc::new((Mutex::new(QueueState::default()), Condvar::new()));
+    let worker_shared = Arc::clone(&shared);
+    let (out_tx, out_rx) = mpsc::channel::<SampleResult>();
+    std::thread::spawn(move || {
+        let mut templates = None;
+        let (lock, cvar) = &*worker_shared;
+        loop {
+            let job = {
+                let Ok(mut q) = lock.lock() else {
+                    break;
+                };
+                while q.pending.is_empty() && !q.closed {
+                    q = match cvar.wait(q) {
+                        Ok(guard) => guard,
+                        Err(_) => return,
+                    };
+                }
+                if q.closed && q.pending.is_empty() {
+                    break;
+                }
+                let Some(job) = q.pop() else {
+                    continue;
+                };
+                job
+            };
+            if PAUSED.load(Ordering::Relaxed) {
+                continue;
+            }
+            unsafe {
+                let hwnd = job.hwnd as HWND;
+                let mut pid = 0;
+                if GetWindowThreadProcessId(hwnd, &mut pid) == 0
+                    || job.pid != pid
+                    || IsHungAppWindow(hwnd) != 0
+                    || !job.current()
+                {
+                    continue;
+                }
+                let templates = templates.get_or_insert_with(|| Templates::build());
+                if let Some(badge) = sample(hwnd, job.allow_full, templates) {
+                    if job.current() {
+                        if out_tx
+                            .send(SampleResult {
+                                kind: job.kind,
+                                hwnd: job.hwnd,
+                                pid: job.pid,
+                                pane: job.pane,
+                                generation: job.generation,
+                                badge,
+                            })
+                            .is_ok()
+                        {
+                            PostMessageW(owner as _, RESULT_READY, 0, 0);
+                        }
+                    }
+                }
+            }
+        }
+    });
+    (Sender { shared }, out_rx)
+}
+
+// 查找微信 4.x 内部的实际渲染子窗口（MMUIRenderSubWindow / MMUIRenderSubWindowHW）及其相对主窗口客户区的偏移。
+pub(crate) unsafe fn find_render_subwindow(w: HWND) -> Option<(HWND, i32, i32)> {
+    unsafe extern "system" fn visit(child: HWND, data: LPARAM) -> i32 {
+        let mut cls = [0u16; 64];
+        let len = GetClassNameW(child, cls.as_mut_ptr(), cls.len() as i32);
+        let name = String::from_utf16_lossy(&cls[..len as usize]);
+        if !name.starts_with("MMUIRenderSubWindow") {
+            return 1;
+        }
+        let mut r = RECT::default();
+        if GetClientRect(child, &mut r) != 0 && r.right >= 100 && r.bottom >= 100 {
+            *(data as *mut HWND) = child;
+            return 0;
+        }
+        1
+    }
+    let mut sub: HWND = null_mut();
+    EnumChildWindows(w, Some(visit), &mut sub as *mut HWND as _);
+    if sub.is_null() {
+        return None;
+    }
+    let (mut p_main, mut p_sub) = (POINT::default(), POINT::default());
+    if ClientToScreen(w, &mut p_main) == 0 || ClientToScreen(sub, &mut p_sub) == 0 {
+        return Some((sub, 0, 0));
+    }
+    Some((sub, p_sub.x - p_main.x, p_sub.y - p_main.y))
+}
+
+// 按客户区坐标裁剪并只读取左上角消息图标的角标区，不使用桌面 DC、不落盘。
+unsafe fn sample(w: HWND, allow_full: bool, templates: &Templates) -> Option<Badge> {
+    let dpi = GetDpiForWindow(w).clamp(96, 480) as i32;
+    let px = |n: i32| (n * dpi + 48) / 96;
+    let (left, top, width, height) = (px(20), px(56), px(76), px(124));
+    let dc = CreateCompatibleDC(null_mut());
+    if dc.is_null() {
+        return None;
+    }
+    let capture = |target: HWND, flags: u32, ox: i32, oy: i32| -> Option<Badge> {
+        let (tl, tt, tr, tb) = (left - ox, top - oy, width - ox, height - oy);
+        if tl < 0 || tt < 0 || tr <= tl || tb <= tt {
+            return None;
+        }
+        let info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: tr,
+                biHeight: -tb,
+                biPlanes: 1,
+                biBitCount: 32,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut ptr = null_mut();
+        let bmp = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut ptr, null_mut(), 0);
+        if bmp.is_null() {
+            return None;
+        }
+        let old = SelectObject(dc, bmp);
+        let len = (tr * tb) as usize;
+        std::slice::from_raw_parts_mut(ptr.cast::<u32>(), len).fill(0);
+        let out = if IntersectClipRect(dc, tl, tt, tr, tb) > 1 {
+            let printed = if let Some(_pw) = try_enter_print_window() {
+                PrintWindow(target, dc, flags) != 0 && GdiFlush() != 0
+            } else {
+                false
+            };
+            if printed {
+                let mut pixels = Vec::with_capacity(((tr - tl) * (tb - tt)) as usize);
+                for y in tt..tb {
+                    let row = ptr.cast::<u32>().add((y * tr + tl) as usize);
+                    pixels.extend_from_slice(std::slice::from_raw_parts(row, (tr - tl) as usize));
+                }
+                detect(&pixels, (tr - tl) as usize, dpi as usize, templates)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        SelectObject(dc, old);
+        DeleteObject(bmp);
+        out
+    };
+    // 优先读取渲染子窗口，只有当前可见的微信才允许回退到完整合成帧。
+    let result = find_render_subwindow(w)
+        .and_then(|(sub, ox, oy)| capture(sub, PW_CLIENTONLY, ox, oy))
+        .or_else(|| capture(w, PW_CLIENTONLY, 0, 0))
+        .or_else(|| {
+            if allow_full {
+                capture(w, PW_CLIENTONLY | PW_RENDERFULLCONTENT, 0, 0)
+            } else {
+                None
+            }
+        });
+    DeleteDC(dc);
+    result
+}
+
+// 仅在窄条缓冲内按每行头像右上角小块查找第一个带红色数字角标的非免打扰会话。
+// 同时接受模板识别出的 Badge::Count 与“大红圆 + 内部白色笔画”几何特征，避免抗锯齿漏判且 100% 排除 8x8 纯小红点。
+fn is_numbered_red_badge(pixels: &[u32], width: usize, dpi: usize, templates: &Templates) -> bool {
+    if matches!(detect(pixels, width, dpi, templates), Some(Badge::Count(_))) {
+        return true;
+    }
+    let mut red = 0usize;
+    let (mut x0, mut x1, mut y0, mut y1) = (width, 0usize, usize::MAX, 0usize);
+    for (i, &p) in pixels.iter().enumerate() {
+        let [b, g, r, _] = p.to_le_bytes();
+        if r > 190 && g < 128 && b < 145 && r.saturating_sub(g) > 95 && g.abs_diff(b) < 65 {
+            let (x, y) = (i % width, i / width);
+            x0 = x0.min(x);
+            x1 = x1.max(x);
+            y0 = y0.min(y);
+            y1 = y1.max(y);
+            red += 1;
+        }
+    }
+    if red == 0 || x1 <= x0 + 2 || y1 <= y0 + 2 {
+        return false;
+    }
+    let (dx, dy) = (x1 - x0 + 1, y1 - y0 + 1);
+    let min_side = (11 * dpi) / 96;
+    let max_w = (36 * dpi) / 96;
+    let max_h = (24 * dpi) / 96;
+    if dx < min_side || dy < min_side || dx > max_w || dy > max_h || red * 100 < dx * dy * 25 {
+        return false;
+    }
+    let mut bright = 0usize;
+    for y in (y0 + 1)..y1 {
+        for x in (x0 + 1)..x1 {
+            let [b, g, r, _] = pixels[y * width + x].to_le_bytes();
+            if r > 170 && g.min(b) >= 132 {
+                bright += 1;
+            }
+        }
+    }
+    bright >= 5
+}
+
+fn find_badge_row_in_strip(
+    strip: &[u32],
+    strip_w: usize,
+    strip_h: usize,
+    origin: (i32, i32),
+    boxes: &[Option<(i32, i32, i32, i32)>],
+    dpi: usize,
+    templates: &Templates,
+) -> Option<usize> {
+    let mut patch = Vec::new();
+    for (idx, item) in boxes.iter().enumerate() {
+        let Some((l, t, r, b)) = *item else {
+            continue;
+        };
+        let x0 = (l - origin.0).max(0) as usize;
+        let y0 = (t - origin.1).max(0) as usize;
+        let x1 = (r - origin.0).min(strip_w as i32).max(0) as usize;
+        let y1 = (b - origin.1).min(strip_h as i32).max(0) as usize;
+        if x1 <= x0 || y1 <= y0 {
+            continue;
+        }
+        let pw = x1 - x0;
+        patch.clear();
+        patch.reserve(pw * (y1 - y0));
+        for y in y0..y1 {
+            let row_start = y * strip_w + x0;
+            patch.extend_from_slice(&strip[row_start..row_start + pw]);
+        }
+        if is_numbered_red_badge(&patch, pw, dpi, templates) {
+            return Some(idx);
+        }
+    }
+    None
+}
+
+// 微信 4.x 会话列表 UIA 文本未标注单条未读时，仅采样非免打扰可见行头像右上角窄条角标区（不落盘、不读聊天区）。
+pub(crate) unsafe fn find_wechat_badge_row(
+    w: HWND,
+    rows: &[(i32, i32, i32, i32)],
+    templates: &Templates,
+) -> Option<usize> {
+    if rows.is_empty() {
+        return None;
+    }
+    let mut client = RECT::default();
+    if GetClientRect(w, &mut client) == 0 || client.right <= 0 || client.bottom <= 0 {
+        return None;
+    }
+    let dpi = GetDpiForWindow(w).clamp(96, 480) as i32;
+    let px = |n: i32| (n * dpi + 48) / 96;
+    let mut boxes = Vec::with_capacity(rows.len());
+    let (mut min_l, mut min_t, mut max_r, mut max_b) = (i32::MAX, i32::MAX, 0i32, 0i32);
+    for &(l, t, r, b) in rows {
+        // 实测微信 4.x 会话头像右上角角标中心在相对行左上角 (48, 14) DIP；避开 y>=28 头像中下部图案。
+        let bl = (l + px(34)).max(l).clamp(0, client.right);
+        let bt = (t + px(3)).max(t).clamp(0, client.bottom);
+        let br = (l + px(66)).min(r).clamp(0, client.right);
+        let bb = (t + px(26)).min(b).clamp(0, client.bottom);
+        if br > bl + 4 && bb > bt + 4 {
+            min_l = min_l.min(bl);
+            min_t = min_t.min(bt);
+            max_r = max_r.max(br);
+            max_b = max_b.max(bb);
+            boxes.push(Some((bl, bt, br, bb)));
+        } else {
+            boxes.push(None);
+        }
+    }
+    if min_l >= max_r || min_t >= max_b {
+        return None;
+    }
+    let dc = CreateCompatibleDC(null_mut());
+    if dc.is_null() {
+        return None;
+    }
+    let grab = |target: HWND, flags: u32, ox: i32, oy: i32| -> Option<Vec<u32>> {
+        let (tl, tt, tr, tb) = (min_l - ox, min_t - oy, max_r - ox, max_b - oy);
+        if tl < 0 || tt < 0 || tr <= tl || tb <= tt {
+            return None;
+        }
+        let info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: tr,
+                biHeight: -tb,
+                biPlanes: 1,
+                biBitCount: 32,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut ptr = null_mut();
+        let bmp = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut ptr, null_mut(), 0);
+        if bmp.is_null() {
+            return None;
+        }
+        let old = SelectObject(dc, bmp);
+        let len = (tr * tb) as usize;
+        std::slice::from_raw_parts_mut(ptr.cast::<u32>(), len).fill(0);
+        let sw = (tr - tl) as usize;
+        let sh = (tb - tt) as usize;
+        let mut out = None;
+        let printed = if IntersectClipRect(dc, tl, tt, tr, tb) > 1 {
+            if let Some(_pw) = try_enter_print_window() {
+                PrintWindow(target, dc, flags) != 0 && GdiFlush() != 0
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if printed {
+            let mut pixels = Vec::with_capacity(sw * sh);
+            for y in tt..tb {
+                let row = ptr.cast::<u32>().add((y * tr + tl) as usize);
+                pixels.extend_from_slice(std::slice::from_raw_parts(row, sw));
+            }
+            if let Some(&first) = pixels.first() {
+                if pixels.iter().any(|&p| (p & 0xffffff) != (first & 0xffffff)) {
+                    out = Some(pixels);
+                }
+            }
+        }
+        SelectObject(dc, old);
+        DeleteObject(bmp);
+        out
+    };
+    let strip = find_render_subwindow(w)
+        .and_then(|(sub, ox, oy)| grab(sub, PW_CLIENTONLY, ox, oy))
+        .or_else(|| grab(w, PW_CLIENTONLY, 0, 0))
+        .or_else(|| grab(w, PW_CLIENTONLY | PW_RENDERFULLCONTENT, 0, 0));
+    DeleteDC(dc);
+    let strip = strip?;
+    find_badge_row_in_strip(
+        &strip,
+        (max_r - min_l) as usize,
+        (max_b - min_t) as usize,
+        (min_l, min_t),
+        &boxes,
+        dpi as usize,
+        templates,
+    )
+}
+
+fn recognize_count(
+    pixels: &[u32],
+    stride: usize,
+    bbox: (usize, usize, usize, usize),
+    templates: &Templates,
+) -> Option<u32> {
+    let (x0, x1, y0, y1) = bbox;
+    let bw = x1 - x0 + 1;
+    let bh = y1 - y0 + 1;
+    if bw < 7 || bh < 7 {
+        return None;
+    }
+    // 去掉红圆外缘 1px，避免外侧亮背景混入数字统计。
+    let ix0 = x0 + 1;
+    let ix1 = x1 - 1;
+    let iy0 = y0 + 1;
+    let iy1 = y1 - 1;
+    let iw = ix1 - ix0 + 1;
+    let ih = iy1 - iy0 + 1;
+
+    let mut mask = vec![0.0f32; iw * ih];
+    let mut col_sum = vec![0.0f32; iw];
+    let mut bright_px = 0usize;
+    for y in 0..ih {
+        for x in 0..iw {
+            let [b, g, r, _] = pixels[(iy0 + y) * stride + (ix0 + x)].to_le_bytes();
+            let v = g.min(b);
+            if r > 170 && v >= 132 {
+                let a = ((v as f32 - 115.0) / 140.0).clamp(0.0, 1.0);
+                mask[y * iw + x] = a;
+                col_sum[x] += a;
+                bright_px += 1;
+            }
+        }
+    }
+    if bright_px < 4 {
+        return None;
+    }
+    // 按列投影切分字符段
+    let mut segs: Vec<(usize, usize)> = Vec::new();
+    let mut start: Option<usize> = None;
+    for (x, &sum) in col_sum.iter().enumerate() {
+        if sum >= 0.35 {
+            if start.is_none() {
+                start = Some(x);
+            }
+        } else if let Some(s) = start.take() {
+            segs.push((s, x - 1));
+        }
+    }
+    if let Some(s) = start {
+        segs.push((s, iw - 1));
+    }
+    if segs.is_empty() || segs.len() > 4 {
+        return None;
+    }
+    let mut chars = String::new();
+    for (sx0, sx1) in segs {
+        let (mut ry0, mut ry1) = (ih, 0usize);
+        for y in 0..ih {
+            for x in sx0..=sx1 {
+                if mask[y * iw + x] >= 0.15 {
+                    ry0 = ry0.min(y);
+                    ry1 = ry1.max(y);
+                }
+            }
+        }
+        if ry1 < ry0 {
+            continue;
+        }
+        let cw = sx1 - sx0 + 1;
+        let ch = ry1 - ry0 + 1;
+        if ch < 3 {
+            continue;
+        }
+        let mut patch = Vec::with_capacity(cw * ch);
+        for y in ry0..=ry1 {
+            for x in sx0..=sx1 {
+                patch.push(mask[y * iw + x]);
+            }
+        }
+        if let Some((c, score)) = templates.classify(&patch, cw, ch) {
+            if score >= 0.35 {
+                chars.push(c);
+            }
+        }
+    }
+    if chars.is_empty() {
+        return None;
+    }
+    if chars.ends_with('+') {
+        let prefix = chars.trim_end_matches('+');
+        if let Ok(n) = prefix.parse::<u32>() {
+            return Some(if n >= 99 { 100 } else { n.max(1) });
+        }
+        return Some(100);
+    }
+    chars
+        .parse::<u32>()
+        .ok()
+        .filter(|&n| n > 0)
+        .map(|n| n.min(100))
+}
+
+// 判定小块饱和红色并识别其中的数字角标。空白帧不能用作消息已读的依据。
+fn detect(pixels: &[u32], width: usize, dpi: usize, templates: &Templates) -> Option<Badge> {
+    let mut red = 0;
+    let (mut x0, mut x1, mut y0, mut y1) = (width, 0, usize::MAX, 0);
+    let mut contrast = false;
+    for (i, &p) in pixels.iter().enumerate() {
+        let [b, g, r, _] = p.to_le_bytes();
+        contrast |= (pixels[0] & 0xffffff) != (p & 0xffffff);
+        if r > 190 && g < 128 && b < 145 && r.saturating_sub(g) > 95 && g.abs_diff(b) < 65 {
+            let (x, y) = (i % width, i / width);
+            x0 = x0.min(x);
+            x1 = x1.max(x);
+            y0 = y0.min(y);
+            y1 = y1.max(y);
+            red += 1;
+        }
+    }
+    if !contrast {
+        return None;
+    }
+    if red == 0 {
+        return Some(Badge::None);
+    }
+    let (dx, dy) = (x1 - x0 + 1, y1 - y0 + 1);
+    let valid_shape = (4 * dpi..=40 * dpi).contains(&(dx * 96))
+        && (4 * dpi..=24 * dpi).contains(&(dy * 96))
+        && red * 100 >= dx * dy * 25
+        && dx * 2 >= dy
+        && dx <= dy * 4;
+    if !valid_shape {
+        return Some(Badge::None);
+    }
+    if let Some(n) = recognize_count(pixels, width, (x0, x1, y0, y1), templates) {
+        Some(Badge::Count(n))
+    } else {
+        Some(Badge::Dot)
+    }
+}
+
+#[test]
+fn dot_empty_and_blank_frames() {
+    let templates = unsafe { Templates::build() };
+    let mut b = vec![0x202024; 56 * 68];
+    assert_eq!(detect(&b, 56, 96, &templates), None);
+    b[10] = 0xffffff;
+    assert_eq!(detect(&b, 56, 96, &templates), Some(Badge::None));
+    for y in 16..24 {
+        b[y * 56 + 12..y * 56 + 20].fill(0xfa5151);
+    }
+    assert_eq!(detect(&b, 56, 96, &templates), Some(Badge::Dot));
+    b[3700] = 0xfa5151;
+    assert_eq!(detect(&b, 56, 96, &templates), Some(Badge::None));
+}
+
+#[test]
+fn real_wechat_digit_one_and_multi_digits() {
+    let templates = unsafe { Templates::build() };
+    // 来自真实微信 4.x 侧栏 96 DPI 截图的 15×15 红色数字「1」角标点阵
+    let art = [
+        "      ...      ",
+        "    ........   ",
+        "  ...........  ",
+        "  ............ ",
+        " .....+#...... ",
+        " ....###.......",
+        ".....++#.......",
+        "......+#.......",
+        "......+#.......",
+        " .....+#.......",
+        " .....+#...... ",
+        "  ....+#...... ",
+        "  ...........  ",
+        "   .........   ",
+        "     .....     ",
+    ];
+    let (w, h) = (56usize, 68usize);
+    let mut buf = vec![0x1f1f20u32; w * h];
+    buf[0] = 0x2a2a2c;
+    for (dy, row) in art.iter().enumerate() {
+        for (dx, ch) in row.chars().enumerate() {
+            let px = match ch {
+                '.' => 0xfa5151,
+                '+' => 0xfca8a8,
+                '#' => 0xffffff,
+                _ => continue,
+            };
+            buf[(20 + dy) * w + (14 + dx)] = px;
+        }
+    }
+    assert_eq!(detect(&buf, w, 96, &templates), Some(Badge::Count(1)));
+}
+
+#[test]
+fn wechat_strip_picks_first_numbered_badge_and_skips_dot() {
+    let templates = unsafe { Templates::build() };
+    let (sw, sh) = (36usize, 195usize);
+    let mut strip = vec![0x1f1f20u32; sw * sh];
+    strip[0] = 0x2a2a2c;
+    // 第 0 行：空白已读；第 1 行：纯红点（如服务号通知，不应命中）；第 2 行：红色数字「1」（应命中）。
+    for y in 72..80 {
+        strip[y * sw + 14..y * sw + 22].fill(0xfa5151);
+    }
+    let art = [
+        "      ...      ",
+        "    ........   ",
+        "  ...........  ",
+        "  ............ ",
+        " .....+#...... ",
+        " ....###.......",
+        ".....++#.......",
+        "......+#.......",
+        "......+#.......",
+        " .....+#.......",
+        " .....+#...... ",
+        "  ....+#...... ",
+        "  ...........  ",
+        "   .........   ",
+        "     .....     ",
+    ];
+    for (dy, row) in art.iter().enumerate() {
+        for (dx, ch) in row.chars().enumerate() {
+            let px = match ch {
+                '.' => 0xfa5151,
+                '+' => 0xfca8a8,
+                '#' => 0xffffff,
+                _ => continue,
+            };
+            strip[(136 + dy) * sw + (10 + dx)] = px;
+        }
+    }
+    let boxes = [
+        Some((100, 81, 136, 110)),
+        Some((100, 146, 136, 175)),
+        Some((100, 211, 136, 240)),
+    ];
+    assert_eq!(
+        find_badge_row_in_strip(&strip, sw, sh, (100, 81), &boxes, 96, &templates),
+        Some(2)
+    );
+}
+
+#[test]
+fn queue_coalesces_by_hwnd_and_pane() {
+    let make = |hwnd, pane, generation, allow_full| Request {
+        kind: Kind::WeChat,
+        hwnd,
+        pid: 100,
+        pane,
+        generation,
+        root: 1,
+        allow_full,
+    };
+    let mut q = QueueState::default();
+    for g in 1..=20 {
+        assert_eq!(q.push(make(1, 10, g, g % 2 == 0)), g == 1);
+        if g <= 10 {
+            assert!(!q.push(make(2, 20, g, false)));
+        }
+    }
+    assert_eq!(q.pending.len(), 2);
+    let first = q.pop().unwrap();
+    assert_eq!(
+        (first.hwnd, first.pane, first.generation, first.allow_full),
+        (1, 10, 20, true)
+    );
+    let second = q.pop().unwrap();
+    assert_eq!((second.hwnd, second.pane, second.generation), (2, 20, 10));
+    assert!(q.pop().is_none());
+    assert!(q.push(make(2, 20, 11, false)));
+}
+
+#[test]
+fn print_gate_drains_in_flight_and_times_out_safely() {
+    let gate = PrintGate::new();
+    let g1 = gate.try_enter().expect("g1 enter");
+    let g2 = gate.try_enter().expect("g2 enter");
+    std::thread::scope(|s| {
+        s.spawn(move || {
+            std::thread::sleep(Duration::from_millis(35));
+            drop(g1);
+        });
+        s.spawn(move || {
+            std::thread::sleep(Duration::from_millis(75));
+            drop(g2);
+        });
+        let start = std::time::Instant::now();
+        let pause = gate.pause_guard(Duration::from_millis(400));
+        assert!(pause.drained);
+        assert!(start.elapsed() >= Duration::from_millis(60));
+        assert!(gate.try_enter().is_none());
+        drop(pause);
+    });
+
+    // 嵌套持久暂停（WM_ENTERSIZEMOVE / client_drag）时，pause_guard 退出不得提前恢复。
+    gate.set_paused(true);
+    let nested = gate.pause_guard(Duration::from_millis(50));
+    assert!(nested.drained);
+    drop(nested);
+    assert!(gate.try_enter().is_none());
+    gate.set_paused(false);
+
+    // 模拟卡住的 in_flight：有限超时返回且不死锁。
+    let stuck = gate.try_enter().expect("stuck enter");
+    let timeout_pause = gate.pause_guard(Duration::from_millis(40));
+    assert!(!timeout_pause.is_drained());
+    assert!(gate.try_enter().is_none());
+    drop(timeout_pause);
+    drop(stuck);
+    assert!(gate.try_enter().is_some());
+}
+
+#[test]
+fn nested_pause_guards_wait_once_and_report_drained() {
+    let gate = PrintGate::new();
+    let stuck = gate.try_enter().expect("in_flight enter");
+    let start = std::time::Instant::now();
+    let outer = gate.pause_guard(PAUSE_WAIT_TIMEOUT);
+    let inner1 = gate.pause_guard(PAUSE_WAIT_TIMEOUT);
+    let inner2 = gate.pause_guard(PAUSE_WAIT_TIMEOUT);
+    let elapsed = start.elapsed();
+    assert!(!outer.is_drained());
+    assert!(!inner1.is_drained());
+    assert!(!inner2.is_drained());
+    assert!(
+        elapsed >= Duration::from_millis(250) && elapsed < Duration::from_millis(600),
+        "nested pause_guards should wait only once (~300ms), got {elapsed:?}"
+    );
+    assert!(gate.try_enter().is_none());
+    drop(inner2);
+    assert!(gate.try_enter().is_none());
+    drop(inner1);
+    assert!(gate.try_enter().is_none());
+    drop(outer);
+
+    // 跨线程并发调用仍独立等待，不跳过阻塞保护。
+    let other_elapsed = std::thread::scope(|s| {
+        s.spawn(|| {
+            let t = std::time::Instant::now();
+            let other = gate.pause_guard(Duration::from_millis(120));
+            assert!(!other.is_drained());
+            t.elapsed()
+        })
+        .join()
+        .unwrap()
+    });
+    assert!(other_elapsed >= Duration::from_millis(90));
+
+    drop(stuck);
+    let t = std::time::Instant::now();
+    let ready = gate.pause_guard(PAUSE_WAIT_TIMEOUT);
+    assert!(ready.is_drained());
+    assert!(t.elapsed() < Duration::from_millis(100));
+}

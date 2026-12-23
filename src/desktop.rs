@@ -1,0 +1,723 @@
+use super::*;
+use serde::{Deserialize, Serialize};
+use std::{collections::BTreeMap, fs, io, path::PathBuf};
+use windows_sys::Win32::{
+    System::Registry::*,
+    UI::{Controls::Dialogs::*, Shell::*},
+};
+
+pub const TRAY: u32 = WM_APP + 1;
+pub const OPEN: usize = 201;
+pub const EXIT: usize = 202;
+pub const AUTOSTART: usize = 203;
+pub const SYSTEM: usize = 204;
+pub const LIGHT: usize = 205;
+pub const DARK: usize = 206;
+pub const RESTORE_NORMAL: usize = 207;
+pub const OPEN_UNREAD: usize = 208;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BadgeMode {
+    Account,
+    Initial,
+    Local,
+}
+
+impl Default for BadgeMode {
+    fn default() -> Self {
+        Self::Account
+    }
+}
+
+#[derive(Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct AccountProfile {
+    pub tone: Option<usize>,
+    pub show_name: bool,
+    pub mode: Option<BadgeMode>,
+    pub avatar_path: Option<String>,
+}
+
+impl AccountProfile {
+    pub fn resolved_mode(&self) -> BadgeMode {
+        if let Some(m) = self.mode {
+            return m;
+        }
+        if !self.show_name && self.avatar_path.is_some() {
+            BadgeMode::Local
+        } else if self.show_name {
+            BadgeMode::Initial
+        } else {
+            BadgeMode::Account
+        }
+    }
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    pub wechat_compat: bool,
+    pub theme: usize,
+    pub collapsed: bool,
+    pub window: Option<[i32; 4]>,
+    pub maximized: bool,
+    pub order: Vec<(String, String)>,
+    pub notes: BTreeMap<String, String>,
+    pub profiles: BTreeMap<String, AccountProfile>,
+    pub auto_attach_authorized: Option<bool>,
+    #[serde(default = "default_true")]
+    pub auto_check_update: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            wechat_compat: true,
+            theme: 0,
+            collapsed: false,
+            window: None,
+            maximized: false,
+            order: Vec::new(),
+            notes: BTreeMap::new(),
+            profiles: BTreeMap::new(),
+            auto_attach_authorized: None,
+            auto_check_update: true,
+        }
+    }
+}
+
+fn is_account_key(key: &str) -> bool {
+    key.starts_with("wechat:account:")
+}
+
+fn file() -> io::Result<PathBuf> {
+    Ok(std::env::current_exe()?.with_extension("json"))
+}
+
+impl Settings {
+    pub fn low_interference(&self, kind: Kind) -> bool {
+        self.wechat_compat && kind == Kind::WeChat
+    }
+
+    pub fn auto_attach_enabled(&self) -> bool {
+        self.auto_attach_authorized != Some(false)
+    }
+    pub fn load() -> io::Result<Self> {
+        match fs::read(file()?) {
+            Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(err) => Err(err),
+        }
+    }
+    pub fn save(&self) -> io::Result<()> {
+        let path = file()?;
+        let temp = path.with_extension("json.tmp");
+        fs::write(&temp, serde_json::to_vec_pretty(self)?)?;
+        fs::rename(temp, path)
+    }
+    pub fn set_note(&mut self, c: &client::Client, note: &str) {
+        if let Some(account) = &c.account {
+            if note.is_empty() {
+                self.notes.remove(account);
+            } else {
+                self.notes.insert(account.clone(), note.to_string());
+            }
+        }
+    }
+    pub fn set_profile(&mut self, c: &client::Client, profile: AccountProfile) {
+        // 仅对跨重启稳定的账号键持久化标识偏好；无稳定账号身份时仅保持当前窗口临时内存绑定。
+        if let Some(account) = &c.account {
+            self.profiles.insert(account.clone(), profile);
+        }
+    }
+    pub fn profile_for(&self, c: &client::Client) -> Option<AccountProfile> {
+        let account = c.account.as_deref()?;
+        self.profiles.get(account).cloned()
+    }
+    pub fn note_for(&self, c: &client::Client) -> Option<String> {
+        if let Some(account) = &c.account {
+            if let Some(note) = self.notes.get(account) {
+                if !note.is_empty() {
+                    return Some(note.clone());
+                }
+            }
+            if let Some((_, note)) = self.order.iter().find(|(k, _)| k == account) {
+                if !note.is_empty() {
+                    return Some(note.clone());
+                }
+            }
+            return None;
+        }
+        let prefix = format!("{}-", c.key);
+        self.order
+            .iter()
+            .find(|(key, _)| key == &c.key || key.starts_with(&prefix))
+            .map(|(_, note)| note.clone())
+            .filter(|n| !n.is_empty())
+    }
+    pub fn remember(&mut self, clients: &[client::Client]) {
+        if clients.is_empty() {
+            return;
+        }
+        let mut next: Vec<(String, String)> =
+            Vec::with_capacity(self.order.len().max(clients.len()));
+        for c in clients {
+            if c.ambiguous {
+                continue;
+            }
+            let key = c.account.as_deref().unwrap_or(&c.key).to_string();
+            if let Some(account) = &c.account {
+                if !c.note.is_empty() {
+                    self.notes.insert(account.clone(), c.note.clone());
+                }
+            }
+            if !next.iter().any(|(k, _)| k == &key) {
+                next.push((key, c.note.clone()));
+            }
+        }
+        // 保留暂时关闭/离线的稳定账号键顺序，避免重启微信后顺序丢失。
+        for (key, note) in &self.order {
+            if next.len() >= 64 {
+                break;
+            }
+            if is_account_key(key) && !next.iter().any(|(k, _)| k == key) {
+                let kept = self.notes.get(key).cloned().unwrap_or_else(|| note.clone());
+                next.push((key.clone(), kept));
+            }
+        }
+        self.order = next;
+    }
+    pub fn rank(&self, c: &client::Client) -> usize {
+        if c.ambiguous {
+            return usize::MAX;
+        }
+        if let Some(account) = &c.account {
+            if let Some(pos) = self.order.iter().position(|(key, _)| key == account) {
+                return pos;
+            }
+        }
+        let prefix = format!("{}-", c.key);
+        self.order
+            .iter()
+            .position(|(key, _)| key == &c.key || key.starts_with(&prefix))
+            .unwrap_or(usize::MAX)
+    }
+    pub unsafe fn dark(&self) -> bool {
+        match self.theme {
+            DARK => true,
+            LIGHT => false,
+            _ => {
+                let mut value = 1u32;
+                RegGetValueW(
+                    HKEY_CURRENT_USER,
+                    w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"),
+                    w!("AppsUseLightTheme"),
+                    RRF_RT_REG_DWORD,
+                    null_mut(),
+                    (&mut value as *mut u32).cast(),
+                    &mut 4,
+                );
+                value == 0
+            }
+        }
+    }
+}
+
+unsafe fn string_value(root: HKEY, key: *const u16, name: *const u16) -> Option<String> {
+    let mut buf = [0u16; 2048];
+    let mut bytes = size_of_val(&buf) as u32;
+    if RegGetValueW(
+        root,
+        key,
+        name,
+        RRF_RT_REG_SZ,
+        null_mut(),
+        buf.as_mut_ptr().cast(),
+        &mut bytes,
+    ) != 0
+    {
+        return None;
+    }
+    Some(String::from_utf16_lossy(
+        &buf[..buf.iter().position(|&n| n == 0)?],
+    ))
+}
+#[cfg(not(test))]
+const RUN: *const u16 = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
+#[cfg(test)]
+const RUN: *const u16 = w!("Software\\WeDock.TestStartup");
+const APP: *const u16 = w!("WeDock");
+fn startup_command() -> io::Result<String> {
+    Ok(format!(
+        "\"{}\" --startup",
+        std::env::current_exe()?.display()
+    ))
+}
+pub unsafe fn autostart() -> bool {
+    string_value(HKEY_CURRENT_USER, RUN, APP).is_some_and(|v| Some(v) == startup_command().ok())
+}
+pub unsafe fn toggle_startup() -> io::Result<()> {
+    let command = startup_command()?;
+    let result = match string_value(HKEY_CURRENT_USER, RUN, APP) {
+        Some(s) if s == command => RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN, APP),
+        Some(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "已有其他路径的同名启动项，请先在原程序关闭自启。",
+            ))
+        }
+        None => {
+            let data = wide(&command);
+            RegSetKeyValueW(
+                HKEY_CURRENT_USER,
+                RUN,
+                APP,
+                REG_SZ,
+                data.as_ptr().cast(),
+                (data.len() * 2) as u32,
+            )
+        }
+    };
+    if result != 0 {
+        return Err(io::Error::from_raw_os_error(result as i32));
+    }
+    Ok(())
+}
+
+#[test]
+fn startup_round_trip() {
+    unsafe {
+        let mut scratch = null_mut();
+        let mut disposition = 0;
+        assert_eq!(
+            RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                RUN,
+                0,
+                null(),
+                REG_OPTION_VOLATILE,
+                KEY_ALL_ACCESS,
+                null(),
+                &mut scratch,
+                &mut disposition
+            ),
+            0
+        );
+        RegCloseKey(scratch);
+        assert_eq!(
+            disposition, REG_CREATED_NEW_KEY,
+            "Refusing to touch an existing key"
+        );
+        assert!(!autostart());
+        toggle_startup().unwrap();
+        assert!(autostart());
+        assert!(string_value(HKEY_CURRENT_USER, RUN, APP)
+            .unwrap()
+            .ends_with("\" --startup"));
+        toggle_startup().unwrap();
+        assert!(!autostart());
+        assert_eq!(RegDeleteKeyW(HKEY_CURRENT_USER, RUN), 0);
+    }
+}
+
+unsafe fn installed_path() -> Option<PathBuf> {
+    ["Weixin", "WeChat"].into_iter().find_map(|name| {
+        let key = wide(&format!("Software\\Tencent\\{name}"));
+        let dir = string_value(HKEY_CURRENT_USER, key.as_ptr(), w!("InstallPath"))?;
+        let path = PathBuf::from(dir.trim_matches('"')).join(format!("{name}.exe"));
+        (path.is_absolute() && path.is_file()).then_some(path)
+    })
+}
+
+pub unsafe fn launch(host: HWND, kind: Kind) -> io::Result<()> {
+    let mut path = installed_path();
+    if path.is_none() {
+        let mut buf = [0u16; 1024];
+        let filter = wide("微信主程序\0Weixin.exe;WeChat.exe\0");
+        let title = wide(&format!("选择{}安装目录中的主程序", kind.label()));
+        let mut ofn = OPENFILENAMEW {
+            lStructSize: size_of::<OPENFILENAMEW>() as u32,
+            hwndOwner: host,
+            lpstrFilter: filter.as_ptr(),
+            lpstrFile: buf.as_mut_ptr(),
+            nMaxFile: buf.len() as u32,
+            lpstrTitle: title.as_ptr(),
+            Flags: OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR,
+            ..Default::default()
+        };
+        if GetOpenFileNameW(&mut ofn) == 0 {
+            return Ok(());
+        }
+        let len = buf.iter().position(|&x| x == 0).unwrap_or(buf.len());
+        path = Some(PathBuf::from(String::from_utf16_lossy(&buf[..len])));
+    }
+    let path = path.unwrap();
+    if !path.is_absolute() || !kind.matches_path(&path) {
+        return Err(io::Error::other("请选择 Weixin.exe 或 WeChat.exe"));
+    }
+    std::process::Command::new(&path)
+        .current_dir(path.parent().unwrap())
+        .spawn()?;
+    Ok(())
+}
+
+pub unsafe fn tray(
+    host: HWND,
+    op: u32,
+    unread_windows: usize,
+    has_unknown_unread: bool,
+    icon: HICON,
+) -> bool {
+    let mut data = NOTIFYICONDATAW {
+        cbSize: size_of::<NOTIFYICONDATAW>() as _,
+        hWnd: host,
+        uID: 1,
+        uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
+        uCallbackMessage: TRAY,
+        hIcon: icon,
+        ..Default::default()
+    };
+    let tip = if unread_windows == 0 {
+        "WeDock".to_string()
+    } else if has_unknown_unread {
+        format!("WeDock · {unread_windows} 个窗口有未读（含未知数量提醒）")
+    } else {
+        format!("WeDock · {unread_windows} 个窗口有未读消息")
+    };
+    for (slot, c) in data.szTip.iter_mut().zip(tip.encode_utf16()) {
+        *slot = c;
+    }
+    Shell_NotifyIconW(op, &data) != 0
+}
+
+// 隔离桌面通常没有 Explorer。在交互桌面仅使用本测试的隐藏窗口验证托盘 API。
+#[test]
+fn tray_lifecycle() {
+    unsafe {
+        let w = CreateWindowExW(
+            0,
+            w!("STATIC"),
+            null(),
+            WS_POPUP,
+            0,
+            0,
+            1,
+            1,
+            null_mut(),
+            null_mut(),
+            GetModuleHandleW(null()),
+            null(),
+        );
+        assert!(!w.is_null());
+        let mut pulse = notify::Pulse::new();
+        let base = pulse.icon();
+        let added = tray(w, NIM_ADD, 0, false, base);
+        pulse.sync(w, true);
+        let blank = pulse.icon();
+        let changed = added && tray(w, NIM_MODIFY, 2, true, blank);
+        pulse.tick();
+        let normal = pulse.icon();
+        pulse.sync(w, false);
+        let removed = added && tray(w, NIM_DELETE, 0, false, base);
+        DestroyWindow(w);
+        assert!(!blank.is_null() && base != blank);
+        assert_eq!(normal, base);
+        assert!(
+            added && changed && removed,
+            "interactive Windows taskbar required"
+        );
+    }
+}
+
+pub unsafe fn menu(host: HWND, theme: usize, dark: bool, unread_total: u32, anchor: Option<RECT>) {
+    let mut rows = Vec::new();
+    if anchor.is_none() {
+        rows.push(ui::PopoverRow::Action {
+            id: RESTORE_NORMAL,
+            label: "恢复窗口",
+            icon: ui::PopoverIcon::Restore,
+            checked: false,
+            toggle: None,
+            danger: false,
+        });
+        if unread_total > 0 {
+            let label = match unread_total {
+                1 => "查看未读 (1)",
+                2 => "查看未读 (2)",
+                3 => "查看未读 (3)",
+                4 => "查看未读 (4)",
+                5 => "查看未读 (5)",
+                6 => "查看未读 (6)",
+                7 => "查看未读 (7)",
+                8 => "查看未读 (8)",
+                9 => "查看未读 (9)",
+                _ => "查看未读 (9+)",
+            };
+            rows.push(ui::PopoverRow::Action {
+                id: OPEN_UNREAD,
+                label,
+                icon: ui::PopoverIcon::Unread,
+                checked: false,
+                toggle: None,
+                danger: false,
+            });
+        }
+        rows.push(ui::PopoverRow::Divider);
+    }
+    rows.push(ui::PopoverRow::Header("颜色模式"));
+    for (id, label, icon, checked) in [
+        (
+            SYSTEM,
+            "跟随系统",
+            ui::PopoverIcon::ThemeSystem,
+            !matches!(theme, LIGHT | DARK),
+        ),
+        (LIGHT, "浅色", ui::PopoverIcon::ThemeLight, theme == LIGHT),
+        (DARK, "深色", ui::PopoverIcon::ThemeDark, theme == DARK),
+    ] {
+        rows.push(ui::PopoverRow::Action {
+            id,
+            label,
+            icon,
+            checked,
+            toggle: None,
+            danger: false,
+        });
+    }
+    rows.push(ui::PopoverRow::Divider);
+    rows.push(ui::PopoverRow::Action {
+        id: AUTOSTART,
+        label: "开机自动启动",
+        icon: ui::PopoverIcon::None,
+        checked: false,
+        toggle: Some(autostart()),
+        danger: false,
+    });
+    rows.push(ui::PopoverRow::Divider);
+    rows.push(ui::PopoverRow::Action {
+        id: EXIT,
+        label: "退出并恢复所有窗口",
+        icon: ui::PopoverIcon::Exit,
+        checked: false,
+        toggle: None,
+        danger: true,
+    });
+    if let Some(choice) = ui::show_popover(host, dark, "设置", rows, anchor) {
+        PostMessageW(host, WM_COMMAND, choice, 0);
+    }
+}
+
+pub unsafe fn title_style(w: HWND, dark: bool) {
+    use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
+    let v = dark as i32;
+    DwmSetWindowAttribute(w, 20, (&v as *const i32).cast(), 4);
+    let corner = 2i32; // DWMWCP_ROUND
+    DwmSetWindowAttribute(w, 33, (&corner as *const i32).cast(), 4);
+    // DWMWA_COLOR_NONE (0xFFFFFFFE)：关闭系统默认 1px 外边框，彻底杜绝深色模式白边。
+    let border = 0xFFFF_FFFEu32;
+    DwmSetWindowAttribute(w, 34, (&border as *const u32).cast(), 4);
+}
+
+pub unsafe fn pick_avatar_file(owner: HWND) -> Option<String> {
+    let mut buf = [0u16; 1024];
+    let filter = wide("图片文件 (*.png;*.jpg;*.jpeg;*.bmp;*.gif)\0*.png;*.jpg;*.jpeg;*.bmp;*.gif\0所有文件 (*.*)\0*.*\0");
+    let title = wide("选择本地账号头像");
+    let mut ofn = OPENFILENAMEW {
+        lStructSize: size_of::<OPENFILENAMEW>() as u32,
+        hwndOwner: owner,
+        lpstrFilter: filter.as_ptr(),
+        lpstrFile: buf.as_mut_ptr(),
+        nMaxFile: buf.len() as u32,
+        lpstrTitle: title.as_ptr(),
+        Flags: OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR,
+        ..Default::default()
+    };
+    if GetOpenFileNameW(&mut ofn) == 0 {
+        return None;
+    }
+    let len = buf.iter().position(|&x| x == 0).unwrap_or(buf.len());
+    Some(String::from_utf16_lossy(&buf[..len]))
+}
+
+pub unsafe fn rename(
+    host: HWND,
+    value: &str,
+    tone: usize,
+    mode: BadgeMode,
+    has_account_avatar: bool,
+    avatar_path: Option<&str>,
+    dark: bool,
+) -> Option<ui::EditResult> {
+    ui::show_edit_account(
+        host,
+        value,
+        tone,
+        mode,
+        has_account_avatar,
+        avatar_path,
+        dark,
+    )
+}
+
+#[test]
+fn account_notes_persist_across_offline_and_restart() {
+    let make = |kind, key: &str, account: Option<&str>, note: &str| client::Client {
+        id: client::next_client_id(),
+        generation: client::next_generation(),
+        kind,
+        hwnd: null_mut(),
+        pid: 1,
+        start_time: 1,
+        key: key.into(),
+        account: account.map(str::to_string),
+        edited: false,
+        ambiguous: false,
+        account_probes: 0,
+        next_name_at: None,
+        number: 1,
+        note: note.into(),
+        tone: None,
+        badge_mode: BadgeMode::Account,
+        avatar_path: None,
+        account_avatar: None,
+        avatar_probe_at: None,
+        focus: null_mut(),
+        badge: false,
+        badge_count: 0,
+        flash: false,
+        tray_flash: false,
+        count: 0,
+        pending: None,
+        failed: None,
+        embedded: None,
+    };
+    let mut s = Settings::default();
+    let wx = make(
+        client::Kind::WeChat,
+        "100-aaa",
+        Some("wechat:account:Alice"),
+        "小绿",
+    );
+    let wx2 = make(
+        client::Kind::WeChat,
+        "200-bbb-0x1",
+        Some("wechat:account:Bob"),
+        "工作号",
+    );
+    s.set_note(&wx, &wx.note);
+    s.set_note(&wx2, &wx2.note);
+    s.remember(&[wx, wx2]);
+
+    // 第二个微信离线后，仅对在线微信调用 remember 也不能丢失离线账号的备注与顺序。
+    let wx_online = make(
+        client::Kind::WeChat,
+        "100-aaa",
+        Some("wechat:account:Alice"),
+        "小绿",
+    );
+    s.remember(&[wx_online]);
+    assert_eq!(
+        s.notes.get("wechat:account:Bob").map(String::as_str),
+        Some("工作号")
+    );
+    assert!(s.order.iter().any(|(k, _)| k == "wechat:account:Bob"));
+
+    // 使用新 PID 与 HWND 重登后，账号键应能恢复各自的备注和排序。
+    let wx2_relogged = make(
+        client::Kind::WeChat,
+        "999-zzz-0x99",
+        Some("wechat:account:Bob"),
+        "",
+    );
+    let wx_relogged = make(
+        client::Kind::WeChat,
+        "888-yyy",
+        Some("wechat:account:Alice"),
+        "",
+    );
+    assert_eq!(s.note_for(&wx2_relogged).as_deref(), Some("工作号"));
+    assert_eq!(s.note_for(&wx_relogged).as_deref(), Some("小绿"));
+    assert!(s.rank(&wx_relogged) < s.rank(&wx2_relogged));
+
+    // 用户主动清空备注后移除该账号的持久化记忆。
+    s.set_note(&wx2_relogged, "");
+    s.remember(&[wx_relogged, wx2_relogged]);
+    let wx2_again = make(
+        client::Kind::WeChat,
+        "777-xxx-0x77",
+        Some("wechat:account:Bob"),
+        "",
+    );
+    assert_eq!(s.note_for(&wx2_again), None);
+}
+
+#[test]
+fn legacy_settings_json_preserves_long_notes_and_falls_back_unknown_theme() {
+    let raw = r#"{
+        "theme": 999,
+        "collapsed": true,
+        "window": [100, 80, 1260, 850],
+        "maximized": false,
+        "order": [["wechat:account:Legacy", "这是一个超过十六个字符的旧版超长备注名称"]],
+        "notes": {"wechat:account:Legacy": "这是一个超过十六个字符的旧版超长备注名称"}
+    }"#;
+    let parsed: Settings = serde_json::from_str(raw).unwrap();
+    assert!(parsed.collapsed);
+    assert!(parsed.auto_check_update);
+    assert!(Settings::default().auto_check_update);
+    assert_eq!(parsed.window, Some([100, 80, 1260, 850]));
+    assert!(!matches!(parsed.theme, LIGHT | DARK));
+    assert_eq!(
+        parsed
+            .notes
+            .get("wechat:account:Legacy")
+            .map(String::as_str),
+        Some("这是一个超过十六个字符的旧版超长备注名称")
+    );
+    let disabled: Settings = serde_json::from_str(r#"{"auto_check_update": false}"#).unwrap();
+    assert!(!disabled.auto_check_update);
+}
+
+#[test]
+fn compatibility_and_account_avatar_default_on() {
+    let compat: Settings = serde_json::from_str("{}").unwrap();
+    assert!(compat.low_interference(Kind::WeChat));
+    assert!(Settings::default().low_interference(Kind::WeChat));
+    let disabled: Settings = serde_json::from_str(r#"{"wechat_compat":false}"#).unwrap();
+    assert!(!disabled.low_interference(Kind::WeChat));
+    assert_eq!(BadgeMode::default(), BadgeMode::Account);
+    assert_eq!(
+        AccountProfile::default().resolved_mode(),
+        BadgeMode::Account
+    );
+    assert!(is_account_key("wechat:account:Alice"));
+    assert!(!is_account_key("other:account:Alice"));
+}
+
+#[test]
+fn auto_attach_enabled_defaults_true_and_respects_explicit_false() {
+    let mut s = Settings::default();
+    assert_eq!(s.auto_attach_authorized, None);
+    assert!(s.auto_attach_enabled());
+
+    s.auto_attach_authorized = Some(true);
+    assert!(s.auto_attach_enabled());
+
+    s.auto_attach_authorized = Some(false);
+    assert!(!s.auto_attach_enabled());
+
+    let legacy: Settings = serde_json::from_str(r#"{"theme": 206}"#).unwrap();
+    assert_eq!(legacy.auto_attach_authorized, None);
+    assert!(legacy.auto_attach_enabled());
+
+    let enabled: Settings = serde_json::from_str(r#"{"auto_attach_authorized": true}"#).unwrap();
+    assert!(enabled.auto_attach_enabled());
+
+    let disabled: Settings = serde_json::from_str(r#"{"auto_attach_authorized": false}"#).unwrap();
+    assert!(!disabled.auto_attach_enabled());
+}
