@@ -88,12 +88,20 @@ fn profile_retry(attempts: u8) -> Duration {
 }
 
 fn profile_due(c: &Client, now: Instant, allow_screen: bool) -> bool {
-    let name_due = c.next_name_at.is_none_or(|at| now >= at);
-    let avatar_due = allow_screen
+    allow_screen
         && c.badge_mode == desktop::BadgeMode::Account
         && c.avatar_probe_at
-            .map_or(c.account_avatar.is_none(), |at| now >= at);
-    name_due || avatar_due
+            .map_or(c.account_avatar.is_none(), |at| now >= at)
+}
+
+// Screen pixels can still belong to the old pane just after a Z-order change.
+fn portrait_visible(
+    independent: bool,
+    active: bool,
+    quiet_until: Option<Instant>,
+    now: Instant,
+) -> bool {
+    independent || (active && quiet_until.is_none_or(|until| now >= until))
 }
 
 unsafe fn primary_mouse_down() -> bool {
@@ -225,10 +233,9 @@ struct App {
     shell: u32,
     taskbar: u32,
     taskbar_btn: u32,
-    sampler: Option<(
-        badge::Sender,
-        std::sync::mpsc::Receiver<badge::SampleResult>,
-    )>,
+    sampler: badge::Sampler,
+    next_navigation: Instant,
+    next_tray_retry: Instant,
     account_tx: std::sync::mpsc::SyncSender<client::UiaRequest>,
     account_rx: std::sync::mpsc::Receiver<client::AccountResult>,
     control_guard: Option<Instant>,
@@ -276,7 +283,14 @@ impl App {
         RegisterShellHookWindow(host);
         let pulse = notify::Pulse::new();
         let taskbar_badge = notify::TaskbarBadge::new();
-        let sampler = (!settings.wechat_compat).then(|| badge::worker(host));
+        let sampler = badge::worker(
+            host,
+            if settings.wechat_compat {
+                badge::Source::Navigation
+            } else {
+                badge::Source::WindowPrint
+            },
+        );
         let (account_tx, account_rx) = client::account_worker(host);
         let (update_tx, update_rx) = std::sync::mpsc::channel();
         let tray_flash = notify::TrayFlash::start(host);
@@ -322,6 +336,8 @@ impl App {
             taskbar: RegisterWindowMessageW(w!("TaskbarCreated")),
             taskbar_btn: RegisterWindowMessageW(w!("TaskbarButtonCreated")),
             sampler,
+            next_navigation: Instant::now(),
+            next_tray_retry: Instant::now() + Duration::from_secs(5),
             account_tx,
             account_rx,
             control_guard: None,
@@ -697,6 +713,7 @@ impl App {
         KillTimer(host, UPDATE_PERIOD_TIMER);
         DeregisterShellHookWindow(host);
         self.pulse.sync(host, false);
+        self.pulse.sync_attention(host, false);
         self.taskbar_badge.sync(host, 0);
         if self.tray {
             desktop::tray(host, NIM_DELETE, 0, false, self.pulse.icon());
@@ -1132,16 +1149,23 @@ impl App {
         pick_unread_target(&candidates)
     }
 
-    unsafe fn update_tray(&self) {
+    unsafe fn update_tray(&mut self) {
+        if !self.tray && Instant::now() < self.next_tray_retry {
+            return;
+        }
         let unread = self.unread();
         let unknown = self.has_unknown_unread();
-        if self.tray && !desktop::tray(self.host, NIM_MODIFY, unread, unknown, self.pulse.icon()) {
-            desktop::tray(self.host, NIM_ADD, unread, unknown, self.pulse.icon());
+        self.tray = desktop::tray(self.host, NIM_MODIFY, unread, unknown, self.pulse.icon())
+            || desktop::tray(self.host, NIM_ADD, unread, unknown, self.pulse.icon());
+        if !self.tray {
+            self.next_tray_retry = Instant::now() + Duration::from_secs(10);
         }
     }
 
     unsafe fn update_badges(&mut self) {
-        self.pulse.sync(self.host, self.pending().is_some());
+        let pending = self.pending().is_some();
+        self.pulse.sync(self.host, pending);
+        self.pulse.sync_attention(self.host, pending);
         self.sync_render();
         let unread = self.unread();
         let title = if unread > 0 {
@@ -1453,6 +1477,7 @@ impl App {
                 self.deactivate_client_to_host(old);
             }
             self.switch_quiet_until = Some(Instant::now() + Duration::from_millis(SWITCH_QUIET_MS));
+            self.next_navigation = Instant::now();
         }
         self.active_id = Some(target_id);
         self.focused_id = Some(target_id);
@@ -1655,8 +1680,10 @@ impl App {
             let exact_reattach = reattach
                 .iter()
                 .any(|t| t.matches(c.hwnd as usize, c.pid, c.start_time));
-            if exact_reattach || startup_auto_attach {
-                let _ = c.attach(self.host);
+            if (exact_reattach || startup_auto_attach) && c.attach(self.host).is_ok() {
+                c.deactivate();
+                self.switch_quiet_until =
+                    Some(Instant::now() + Duration::from_millis(SWITCH_QUIET_MS));
             }
             self.clients.push(c);
             changed = true;
@@ -1692,8 +1719,12 @@ impl App {
     unsafe fn probe_accounts(&mut self) {
         let now = Instant::now();
         for c in &mut self.clients {
-            let allow_screen =
-                c.embedded.is_none() || (self.active_id == Some(c.id) && !c.parked());
+            let allow_screen = portrait_visible(
+                c.embedded.is_none(),
+                self.active_id == Some(c.id) && !c.parked(),
+                self.switch_quiet_until,
+                now,
+            );
             if !profile_due(c, now, allow_screen)
                 || !c.valid()
                 || IsIconic(c.hwnd) != 0
@@ -1711,6 +1742,7 @@ impl App {
                 .account_tx
                 .try_send(client::UiaRequest::ProbeAccount {
                     id: c.id,
+                    generation: c.generation,
                     avatar_at,
                     allow_screen,
                     hwnd: c.hwnd as usize,
@@ -1719,7 +1751,6 @@ impl App {
                 })
                 .is_ok()
             {
-                c.next_name_at = Some(retry);
                 c.account_probes = c.account_probes.saturating_add(1);
                 if need_avatar {
                     c.avatar_probe_at = avatar_at;
@@ -1738,6 +1769,17 @@ impl App {
             let Some(i) = self.clients.iter().position(|c| res.matches(c)) else {
                 continue;
             };
+            let c = &self.clients[i];
+            if res.avatar.is_some()
+                && !portrait_visible(
+                    c.embedded.is_none(),
+                    self.active_id == Some(c.id) && !c.parked(),
+                    self.switch_quiet_until,
+                    Instant::now(),
+                )
+            {
+                continue;
+            }
             let change = identity::apply(
                 &mut self.clients,
                 i,
@@ -1823,6 +1865,7 @@ impl App {
             }
         }
         if let Some(first) = first_new {
+            self.switch_quiet_until = Some(Instant::now() + Duration::from_millis(SWITCH_QUIET_MS));
             self.settings.remember(&self.clients);
             self.save();
             let target = if self.current().is_some_and(|c| c.embedded.is_some()) {
@@ -1843,7 +1886,6 @@ impl App {
                 self.layout();
             }
             self.select(target, true);
-            self.probe_accounts();
         } else if let Some(failed_i) = first_failed {
             self.refresh_list();
             self.select(failed_i, false);
@@ -1891,11 +1933,11 @@ impl App {
             return false;
         }
         identity::recheck(&mut self.clients[idx], Instant::now());
+        self.switch_quiet_until = Some(Instant::now() + Duration::from_millis(SWITCH_QUIET_MS));
         self.settings.remember(&self.clients);
         self.save();
         self.refresh_list();
         self.select(idx, true);
-        self.probe_accounts();
         true
     }
 
@@ -1972,43 +2014,57 @@ impl App {
         let active_input_quiet = self
             .last_pane_input
             .is_some_and(|t| t.elapsed() < Duration::from_millis(900));
+        let navigation = self.sampler.source == badge::Source::Navigation;
+        let due = Instant::now() >= self.next_navigation;
+        let switching = self
+            .switch_quiet_until
+            .is_some_and(|until| Instant::now() < until);
+        if navigation && due {
+            self.next_navigation = if switching {
+                self.switch_quiet_until.unwrap_or_else(Instant::now)
+            } else {
+                Instant::now() + Duration::from_millis(850)
+            };
+        }
         for (i, c) in self.clients.iter_mut().enumerate() {
             if c.embedded.is_none() || !c.valid() {
                 continue;
             }
             c.sync_pending_screen_pos();
+            changed |= c.expire_flash(Instant::now());
             if let Some(n) = c.title_count() {
                 if c.set_count(n) {
                     changed = true;
                 }
             }
-            // 兼容模式保留标题计数，不向微信发送 PrintWindow 请求。
-            if self.settings.low_interference(c.kind) {
+            // Read the navigation label even in the background. Never invoke
+            // a chat or dispatch a print request in compatibility mode.
+            if navigation && !due {
                 continue;
             }
             // 用户正在与当前活跃前台窗口交互的 900ms 静默期内跳过其 PrintWindow，后台窗口照常采样。
-            if active_idx == Some(i) && host_live && !c.parked() && active_input_quiet {
+            if !navigation
+                && active_idx == Some(i)
+                && host_live
+                && !c.parked()
+                && active_input_quiet
+            {
                 continue;
             }
             let is_parked = c.parked();
             let Some(e) = &c.embedded else { continue };
-            if self
-                .switch_quiet_until
-                .is_some_and(|until| Instant::now() < until)
-            {
+            if switching && !navigation {
                 continue;
             }
-            let Some((sender, _)) = &self.sampler else {
-                continue;
-            };
-            sender.send(badge::Request {
+            self.sampler.sender.send(badge::Request {
                 kind: c.kind,
                 hwnd: c.hwnd as usize,
                 pid: c.pid,
                 pane: e.pane as usize,
                 generation: c.generation,
                 root: if is_parked { e.surface } else { self.host } as usize,
-                allow_full: is_parked || (active_idx == Some(i) && host_live),
+                allow_rail: navigation && !switching && host_live && active_idx == Some(i),
+                allow_full: !navigation && (is_parked || (active_idx == Some(i) && host_live)),
             });
         }
         if changed {
@@ -2044,8 +2100,7 @@ impl App {
             return;
         }
         if event == self.shell {
-            if !c.flash {
-                c.flash = true;
+            if c.flash.replace(Instant::now()).is_none() {
                 c.notify();
                 self.update_badges();
             }
@@ -2317,16 +2372,26 @@ impl App {
     }
 
     unsafe fn focus_clicked_pane(&mut self, pane: HWND) {
-        if self.keyboard_focus {
-            self.keyboard_focus = false;
+        if self.modal_open || IsIconic(self.host) != 0 || IsWindowVisible(self.host) == 0 {
+            return;
+        }
+        let Some(i) = self.active_index() else { return };
+        let c = &mut self.clients[i];
+        if !c.embedded.as_ref().is_some_and(|e| e.pane == pane)
+            || c.parked()
+            || IsWindowVisible(pane) == 0
+        {
+            return;
+        }
+        let had_focus = std::mem::take(&mut self.keyboard_focus);
+        // Interaction acknowledges the alert, not any conversation. Keep
+        // source badges and alerts belonging to other accounts intact.
+        if c.pending.take().is_some() {
+            self.update_badges();
+        } else if had_focus {
             self.redraw_host();
         }
-        if self
-            .current()
-            .is_some_and(|c| c.embedded.as_ref().is_some_and(|e| e.pane == pane))
-        {
-            self.focus_current_client(false);
-        }
+        self.focus_current_client(false);
     }
 
     unsafe fn handle_pane_input(&mut self, pane: HWND) {
@@ -2456,20 +2521,12 @@ impl App {
         }
     }
 
-    unsafe fn open_from_tray(&mut self) {
-        let target = self.pending();
-        self.show(target);
-        if let Some(i) = target {
-            self.focus_unread(i, false);
-        }
-    }
-
-    unsafe fn open_unread_explicit(&mut self) {
+    unsafe fn open_from_tray(&mut self, explicit_unread: bool) {
         let target = self.pending().or_else(|| self.best_unread());
         self.show(target);
         if let Some(i) = target {
             self.focus_unread(i, false);
-        } else {
+        } else if explicit_unread {
             self.show_toast("当前没有未读消息");
         }
     }
@@ -2499,8 +2556,11 @@ impl App {
             self.select(next, true);
             self.focus_unread(next, false);
         } else {
-            // 仅当前账号有未读且之后无更多会话：环绕回当前账号顶部尝试定位首个普通未读（不误清未读）。
-            self.focus_unread(next, false);
+            if self.settings.wechat_compat {
+                self.show_toast("只有当前账号有未读，请在微信会话列表查看");
+            } else {
+                self.focus_unread(next, false);
+            }
         }
     }
 
@@ -2515,7 +2575,7 @@ impl App {
         }
         if let Some(cur) = self.active_index() {
             let c = &self.clients[cur];
-            // 兼容模式不启动 UIA，也就不会收到 NEXT_UNREAD_MISS，直接轮换账号。
+            // 兼容模式只读取导航标签，直接轮换账号，不点击聊天。
             if !self.settings.low_interference(c.kind)
                 && c.embedded.is_some()
                 && c.unread()
@@ -2740,14 +2800,15 @@ impl App {
             ui::WIN_CLOSE => {
                 PostMessageW(host, WM_CLOSE, 0, 0);
             }
-            desktop::OPEN => self.open_from_tray(),
+            desktop::OPEN => self.open_from_tray(false),
             desktop::RESTORE_NORMAL => self.show(None),
-            desktop::OPEN_UNREAD => self.open_unread_explicit(),
+            desktop::OPEN_UNREAD => self.open_from_tray(true),
             desktop::EXIT => {
                 self.save_window_rect();
                 if self.release() {
                     DeregisterShellHookWindow(host);
                     self.pulse.sync(host, false);
+                    self.pulse.sync_attention(host, false);
                     self.taskbar_badge.sync(host, 0);
                     if self.tray {
                         desktop::tray(host, NIM_DELETE, 0, false, self.pulse.icon());
@@ -2970,6 +3031,14 @@ impl App {
                     7 => vis
                         .get(lp as usize)
                         .map_or(0, |&i| self.clients[i].hwnd as isize),
+                    // Report row state without exposing image data or any message text.
+                    8 => vis.get(lp as usize).map_or(0, |&i| {
+                        let c = &self.clients[i];
+                        (c.account_avatar.is_some() as isize) | ((c.unread() as isize) << 1)
+                    }),
+                    9 => vis
+                        .get(lp as usize)
+                        .map_or(0, |&i| self.clients[i].unread_count() as isize),
                     _ => 0,
                 };
                 return Some(res);
@@ -3267,6 +3336,15 @@ impl App {
             WM_TIMER if wp == BADGE_TIMER => {
                 self.expire_toast_if_due();
                 self.sample();
+                self.pulse.sync_attention(
+                    w,
+                    self.clients
+                        .iter()
+                        .any(|c| c.pending.is_some() && c.unread()),
+                );
+                if !self.tray {
+                    self.update_tray();
+                }
             }
             WM_TIMER if wp == TOAST_TIMER => self.clear_toast(),
             WM_TIMER if wp == ANIM_TIMER => self.tick_anim(),
@@ -3338,6 +3416,7 @@ impl App {
                 return None;
             }
             WM_ACTIVATE if (wp & 0xffff) as u32 != WA_INACTIVE && (wp >> 16) == 0 => {
+                self.pulse.sync_attention(w, false);
                 if self.current().is_some_and(|c| c.parked())
                     && IsWindowVisible(w) != 0
                     && IsIconic(w) == 0
@@ -3357,10 +3436,7 @@ impl App {
             }
             badge::RESULT_READY => {
                 let mut changed = false;
-                let Some((_, rx)) = &self.sampler else {
-                    return Some(0);
-                };
-                while let Ok(res) = rx.try_recv() {
+                while let Ok(res) = self.sampler.results.try_recv() {
                     if let Some(c) = self.clients.iter_mut().find(|c| {
                         c.kind == res.kind
                             && c.hwnd as usize == res.hwnd
@@ -3371,7 +3447,7 @@ impl App {
                                 .is_some_and(|e| e.pane as usize == res.pane)
                             && c.valid()
                     }) {
-                        let (c_changed, _) = c.set_badge(res.badge);
+                        let (c_changed, _) = c.observe(res.observation);
                         changed |= c_changed;
                     }
                 }
@@ -3467,6 +3543,7 @@ impl App {
             WM_SETTINGCHANGE | WM_THEMECHANGED => self.theme(),
             WM_CLOSE => {
                 self.save_window_rect();
+                self.pulse.sync_attention(w, false);
                 if self.tray
                     && desktop::tray(
                         w,
@@ -3490,7 +3567,7 @@ impl App {
                 self.release();
             }
             desktop::TRAY => match lp as u32 {
-                WM_LBUTTONUP => self.open_from_tray(),
+                WM_LBUTTONUP => self.open_from_tray(false),
                 WM_RBUTTONUP | WM_CONTEXTMENU => {
                     self.queue_modal(PendingModal::TrayMenu);
                 }
@@ -4329,6 +4406,9 @@ unsafe extern "system" fn winproc(w: HWND, m: u32, wp: usize, lp: isize) -> isiz
                         5 => r.layout.side_px as isize,
                         6 => r.layout.embed.top as isize,
                         7 => r.vis_hwnds.get(lp as usize).copied().unwrap_or(0) as isize,
+                        8 => r.view.visible_items.get(lp as usize).map_or(0, |row| {
+                            (row.account_avatar.is_some() as isize) | ((row.unread as isize) << 1)
+                        }),
                         _ => 0,
                     };
                     Some(v)
@@ -4682,7 +4762,6 @@ fn test_client(number: usize) -> Client {
         edited: false,
         ambiguous: false,
         account_probes: 0,
-        next_name_at: None,
         number,
         note: String::new(),
         tone: None,
@@ -4693,7 +4772,8 @@ fn test_client(number: usize) -> Client {
         focus: null_mut(),
         badge: false,
         badge_count: 0,
-        flash: false,
+        last_badge: None,
+        flash: None,
         tray_flash: false,
         count: 0,
         pending: None,
@@ -4709,6 +4789,7 @@ fn avatar_result_rejects_old_request_or_reused_window() {
     c.avatar_probe_at = Some(at);
     let reply = client::AccountResult {
         id: c.id,
+        generation: c.generation,
         hwnd: c.hwnd as usize,
         pid: c.pid,
         avatar_at: Some(at),
@@ -4716,6 +4797,9 @@ fn avatar_result_rejects_old_request_or_reused_window() {
         avatar: None,
     };
     assert!(reply.matches(&c));
+    c.generation += 1;
+    assert!(!reply.matches(&c));
+    c.generation -= 1;
     c.avatar_probe_at = Some(at + Duration::from_millis(1));
     assert!(!reply.matches(&c));
     c.avatar_probe_at = Some(at);
@@ -4736,8 +4820,6 @@ fn free_number_reuses_smallest_gap() {
 fn automatic_identity_is_throttled_and_retry_survives_fast_switches() {
     let mut c = test_client(1);
     let now = Instant::now();
-    assert!(profile_due(&c, now, false));
-    c.next_name_at = Some(now + Duration::from_secs(2));
     assert!(!profile_due(&c, now, false));
     c.account = Some("wechat:account:Alice".into());
     assert!(!profile_due(&c, now, false));
@@ -4747,7 +4829,7 @@ fn automatic_identity_is_throttled_and_retry_survives_fast_switches() {
     assert!(profile_due(&c, now + Duration::from_secs(4), true));
     c.badge_mode = desktop::BadgeMode::Local;
     assert!(!profile_due(&c, now + Duration::from_secs(1), true));
-    assert!(profile_due(&c, now + Duration::from_secs(4), true));
+    assert!(!profile_due(&c, now + Duration::from_secs(4), true));
 }
 
 #[test]

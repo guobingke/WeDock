@@ -185,7 +185,14 @@ pub struct SampleResult {
     pub pid: u32,
     pub pane: usize,
     pub generation: u64,
-    pub badge: Badge,
+    pub observation: Observation,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Observation {
+    Tab(Badge),
+    Rail(Badge),
+    Print(Badge),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -215,6 +222,7 @@ pub struct Request {
     pub generation: u64,
     pub root: usize,
     pub allow_full: bool,
+    pub allow_rail: bool,
 }
 
 impl Request {
@@ -446,12 +454,28 @@ impl Drop for Sender {
     }
 }
 
-pub fn worker(host: HWND) -> (Sender, Receiver<SampleResult>) {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Source {
+    Navigation,
+    WindowPrint,
+}
+
+pub struct Sampler {
+    pub sender: Sender,
+    pub results: Receiver<SampleResult>,
+    pub source: Source,
+}
+
+pub fn worker(host: HWND, source: Source) -> Sampler {
     let owner = host as usize;
     let shared = Arc::new((Mutex::new(QueueState::default()), Condvar::new()));
     let worker_shared = Arc::clone(&shared);
     let (out_tx, out_rx) = mpsc::channel::<SampleResult>();
     std::thread::spawn(move || {
+        use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
+        let com = source == Source::Navigation
+            && unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).is_ok() };
+        let mut uia = None;
         let mut templates = None;
         let (lock, cvar) = &*worker_shared;
         loop {
@@ -486,8 +510,27 @@ pub fn worker(host: HWND) -> (Sender, Receiver<SampleResult>) {
                 {
                     continue;
                 }
-                let templates = templates.get_or_insert_with(|| Templates::build());
-                if let Some(badge) = sample(hwnd, job.allow_full, templates) {
+                let value = match source {
+                    Source::Navigation => {
+                        if uia.is_none() && com {
+                            uia = client::automation();
+                        }
+                        client::navigation_badge(
+                            uia.as_ref(),
+                            hwnd,
+                            job.pid,
+                            job.allow_rail,
+                            &mut templates,
+                        )
+                    }
+                    Source::WindowPrint => sample(
+                        hwnd,
+                        job.allow_full,
+                        templates.get_or_insert_with(|| Templates::build()),
+                    )
+                    .map(Observation::Print),
+                };
+                if let Some(observation) = value {
                     if job.current() {
                         if out_tx
                             .send(SampleResult {
@@ -496,7 +539,7 @@ pub fn worker(host: HWND) -> (Sender, Receiver<SampleResult>) {
                                 pid: job.pid,
                                 pane: job.pane,
                                 generation: job.generation,
-                                badge,
+                                observation,
                             })
                             .is_ok()
                         {
@@ -506,8 +549,18 @@ pub fn worker(host: HWND) -> (Sender, Receiver<SampleResult>) {
                 }
             }
         }
+        drop(uia);
+        if com {
+            unsafe {
+                CoUninitialize();
+            }
+        }
     });
-    (Sender { shared }, out_rx)
+    Sampler {
+        sender: Sender { shared },
+        results: out_rx,
+        source,
+    }
 }
 
 // 查找微信 4.x 内部的实际渲染子窗口（MMUIRenderSubWindow / MMUIRenderSubWindowHW）及其相对主窗口客户区的偏移。
@@ -899,7 +952,12 @@ fn recognize_count(
 }
 
 // 判定小块饱和红色并识别其中的数字角标。空白帧不能用作消息已读的依据。
-fn detect(pixels: &[u32], width: usize, dpi: usize, templates: &Templates) -> Option<Badge> {
+pub(crate) fn detect(
+    pixels: &[u32],
+    width: usize,
+    dpi: usize,
+    templates: &Templates,
+) -> Option<Badge> {
     let mut red = 0;
     let (mut x0, mut x1, mut y0, mut y1) = (width, 0, usize::MAX, 0);
     let mut contrast = false;
@@ -1049,6 +1107,7 @@ fn queue_coalesces_by_hwnd_and_pane() {
         generation,
         root: 1,
         allow_full,
+        allow_rail: false,
     };
     let mut q = QueueState::default();
     for g in 1..=20 {

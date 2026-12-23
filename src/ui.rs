@@ -762,12 +762,16 @@ fn badge_text(note: &str, nickname: Option<&str>, number: usize) -> String {
 impl From<&Client> for ItemView {
     fn from(c: &Client) -> Self {
         let badge_text = badge_text(&c.note, c.nickname(), c.number);
-        let state = if c.embedded.is_some() {
-            "已接入"
+        let status = if c.unread_count() > 0 {
+            format!("{} · {} 条未读", c.kind.label(), c.unread_count())
+        } else if c.unread() {
+            format!("{} · 有未读", c.kind.label())
+        } else if c.embedded.is_some() {
+            format!("{} · 已接入", c.kind.label())
         } else if c.failed.is_some() {
-            "接入失败"
+            format!("{} · 接入失败", c.kind.label())
         } else {
-            "独立窗口"
+            format!("{} · 独立窗口", c.kind.label())
         };
         let tone_idx = c.tone.unwrap_or_else(|| c.number.saturating_sub(1)) % TONES.len();
         Self {
@@ -779,7 +783,7 @@ impl From<&Client> for ItemView {
             account_avatar: c.account_avatar.clone(),
             pid: c.pid,
             name: c.name(),
-            status: format!("{} · {state}", c.kind.label()),
+            status,
             badge_text,
             embedded: c.embedded.is_some(),
             failed: c.failed,
@@ -2192,7 +2196,7 @@ impl Canvas {
                     &item.status,
                     [tx, row[1] + 32.0, tw, 18.0],
                     F_SUB,
-                    if item.failed.is_some() {
+                    if item.failed.is_some() || item.unread {
                         p.danger
                     } else {
                         p.minor
@@ -3360,7 +3364,7 @@ unsafe fn paint_edit(w: HWND, dc: HDC, st: &mut EditState) {
             .text(err, [24.0, 134.0, cw - 48.0, 18.0], F_SUB, p.danger);
     } else {
         st.canvas.text(
-            "最多 16 个字符，留空使用微信昵称",
+            "最多 16 个字符，留空显示账号编号",
             [24.0, 134.0, cw - 48.0, 18.0],
             F_SUB,
             p.minor,
@@ -3423,7 +3427,7 @@ unsafe fn paint_edit(w: HWND, dc: HDC, st: &mut EditState) {
                 "自动读取微信头像，暂不可用时显示名称首字或编号".to_owned()
             }
         }
-        desktop::BadgeMode::Initial => "优先显示备注首字，其次是昵称首字或编号".to_owned(),
+        desktop::BadgeMode::Initial => "显示备注首字，未设置时显示编号".to_owned(),
         desktop::BadgeMode::Local => match &st.avatar_path {
             Some(path) => {
                 let fname = std::path::Path::new(path)

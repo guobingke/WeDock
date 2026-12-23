@@ -517,7 +517,7 @@ unsafe fn paint_settings(w: HWND, dc: HDC, st: &mut SettingsState<'_>) {
             20,
             168.0,
             "展开账号侧栏",
-            "显示微信昵称、备注与窗口状态",
+            "显示账号备注与窗口状态",
             !st.snap.collapsed,
         ),
         (

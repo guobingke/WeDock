@@ -1,4 +1,6 @@
 use super::*;
+mod nav;
+mod rail;
 use std::cell::Cell;
 use std::ffi::OsString;
 use std::mem::ManuallyDrop;
@@ -285,7 +287,6 @@ pub struct Client {
     pub edited: bool,
     pub ambiguous: bool,
     pub account_probes: u8,
-    pub next_name_at: Option<Instant>,
     pub number: usize,
     pub note: String,
     pub tone: Option<usize>,
@@ -296,7 +297,8 @@ pub struct Client {
     pub focus: HWND,
     pub badge: bool,
     pub badge_count: u32,
-    pub flash: bool,
+    pub last_badge: Option<badge::Observation>,
+    pub flash: Option<Instant>,
     pub tray_flash: bool,
     pub count: u32,
     // 按窗口记录本次尚未查看的提醒，拖拽改变顺序不会改变目标。
@@ -499,7 +501,6 @@ pub unsafe fn discover() -> Vec<Client> {
                     edited: false,
                     ambiguous: false,
                     account_probes: 0,
-                    next_name_at: None,
                     number: 0,
                     note: String::new(),
                     tone: None,
@@ -511,7 +512,8 @@ pub unsafe fn discover() -> Vec<Client> {
                     count: 0,
                     badge: false,
                     badge_count: 0,
-                    flash: false,
+                    last_badge: None,
+                    flash: None,
                     tray_flash: false,
                     pending: None,
                     failed: None,
@@ -641,7 +643,7 @@ impl Client {
     }
     pub fn unread(&self) -> bool {
         self.embedded.is_some()
-            && (self.unread_count() > 0 || self.flash || self.badge || self.tray_flash)
+            && (self.unread_count() > 0 || self.flash.is_some() || self.badge || self.tray_flash)
     }
     pub fn effective_unread_count(&self) -> u32 {
         let n = self.unread_count();
@@ -661,14 +663,27 @@ impl Client {
     }
     pub fn acknowledge(&mut self) {
         self.pending = None;
-        self.flash = false;
+        self.flash = None;
         self.tray_flash = false;
+    }
+    pub fn expire_flash(&mut self, now: Instant) -> bool {
+        if !self
+            .flash
+            .is_some_and(|t| now.saturating_duration_since(t) >= Duration::from_secs(30))
+        {
+            return false;
+        }
+        self.flash = None;
+        if self.count == 0 && !self.badge && !self.tray_flash {
+            self.pending = None;
+        }
+        true
     }
     pub fn set_count(&mut self, count: u32) -> bool {
         if self.count == count {
             return false;
         }
-        if count > self.count {
+        if count > self.count.max(self.badge_count) {
             self.notify();
         } else if count == 0 && !self.badge && self.badge_count == 0 && !self.tray_flash {
             self.acknowledge();
@@ -676,18 +691,39 @@ impl Client {
         self.count = count;
         true
     }
+    pub fn observe(&mut self, sample: badge::Observation) -> (bool, bool) {
+        use badge::{Badge, Observation::*};
+        // Bare navigation labels omit muted dots. Occlusion isn't evidence
+        // that the previously visible marker disappeared.
+        if sample == Tab(Badge::None) && matches!(self.last_badge, Some(Rail(_))) && self.badge {
+            return (false, false);
+        }
+        let value = match sample {
+            Tab(v) | Rail(v) | Print(v) => v,
+        };
+        let previous = self.last_badge.replace(sample);
+        // Keep a visual count for one ambiguous frame, never indefinitely.
+        let keep_count = matches!(
+            previous,
+            Some(Rail(Badge::Count(_)) | Print(Badge::Count(_)))
+        );
+        self.apply_badge(value, keep_count)
+    }
     pub fn set_badge(&mut self, value: badge::Badge) -> (bool, bool) {
+        self.observe(badge::Observation::Print(value))
+    }
+    fn apply_badge(&mut self, value: badge::Badge, keep_count: bool) -> (bool, bool) {
         let (red, n) = match value {
             badge::Badge::None => (false, 0),
             // 已有精确数字时，单帧偶发识别为纯红点不清空数字，避免侧栏数字闪烁跳动。
-            badge::Badge::Dot => (true, self.badge_count),
+            badge::Badge::Dot => (true, if keep_count { self.badge_count } else { 0 }),
             badge::Badge::Count(k) => (true, k),
         };
         if self.badge == red && self.badge_count == n {
             return (false, false);
         }
         let mut notify = false;
-        if n > self.badge_count || (red && !self.unread()) {
+        if n > self.badge_count.max(self.count) || (red && !self.unread()) {
             self.notify();
             notify = true;
         } else if !red && self.count == 0 && !self.tray_flash {
@@ -703,7 +739,7 @@ impl Client {
         }
         if active {
             self.notify();
-        } else if self.unread_count() == 0 && !self.badge && !self.flash {
+        } else if self.unread_count() == 0 && !self.badge && self.flash.is_none() {
             self.acknowledge();
         }
         self.tray_flash = active;
@@ -898,6 +934,7 @@ impl Client {
         self.count = 0;
         self.badge_count = 0;
         self.badge = false;
+        self.last_badge = None;
         self.acknowledge();
         true
     }
@@ -1259,7 +1296,7 @@ impl Client {
         if IsHungAppWindow(self.hwnd) != 0 || !self.valid() {
             return;
         }
-        self.acknowledge();
+        // Delayed layout/focus retries are not user acknowledgements.
         if IsIconic(self.hwnd) != 0 || (self.embedded.is_some() && IsZoomed(self.hwnd) != 0) {
             ShowWindowAsync(self.hwnd, SW_RESTORE);
         }
@@ -1276,17 +1313,10 @@ impl Client {
     }
 }
 
-fn parse_account_name(raw: &str) -> Option<String> {
-    let name = raw.trim();
-    if name.is_empty() || name.contains(char::is_control) {
-        return None;
-    }
-    Some(format!("{ACCOUNT_PREFIX}{name}"))
-}
-
 pub enum UiaRequest {
     ProbeAccount {
         id: u64,
+        generation: u64,
         avatar_at: Option<Instant>,
         allow_screen: bool,
         hwnd: usize,
@@ -1306,6 +1336,7 @@ pub enum UiaRequest {
 
 pub struct AccountResult {
     pub id: u64,
+    pub generation: u64,
     pub avatar_at: Option<Instant>,
     pub hwnd: usize,
     pub pid: u32,
@@ -1316,6 +1347,7 @@ pub struct AccountResult {
 impl AccountResult {
     pub fn matches(&self, c: &Client) -> bool {
         c.id == self.id
+            && self.generation == c.generation
             && c.hwnd as usize == self.hwnd
             && c.pid == self.pid
             && (self.avatar_at.is_none() || self.avatar_at == c.avatar_probe_at)
@@ -1548,7 +1580,7 @@ impl Avatar {
     }
 }
 
-// 相同的控件类可能也出现在会话区，昵称与头像都必须来自左上角导航栏。
+// 相同的控件类可能也出现在会话区，头像必须来自左上角导航栏。
 fn valid_identity_region(x: i32, y: i32, w: i32, h: i32, dpi: i32) -> bool {
     // UIA 返回物理像素。按宿主显示器换算 16–96 DIP，单次位图始终不超过 1 MiB。
     if !(96..=768).contains(&dpi) {
@@ -1589,8 +1621,23 @@ unsafe fn capture_avatar_from_rect(
     br: windows::Win32::Foundation::RECT,
     tl: POINT,
 ) -> Option<Avatar> {
+    read_visible(hwnd, br, tl, |pixels, w, h| {
+        extract_avatar(pixels, w, h, 0, 0, w, h, kind)
+    })
+}
+
+// A bounded client-area crop, never a window print. Both panes share screen coordinates.
+unsafe fn read_visible<T>(
+    hwnd: HWND,
+    br: windows::Win32::Foundation::RECT,
+    tl: POINT,
+    inspect: impl FnOnce(&[u8], usize, usize) -> Option<T>,
+) -> Option<T> {
     let sw = br.right - br.left;
     let sh = br.bottom - br.top;
+    if !(1..=512).contains(&sw) || !(1..=4096).contains(&sh) || sw * sh > 512 * 512 {
+        return None;
+    }
     let make_dib = |w: i32, h: i32| -> Option<(HDC, HBITMAP, HGDIOBJ, *mut u8)> {
         let dc = CreateCompatibleDC(null_mut());
         if dc.is_null() {
@@ -1648,6 +1695,9 @@ unsafe fn capture_avatar_from_rect(
             && [br.left, br.right - 1]
                 .into_iter()
                 .all(|x| belongs(x, br.top) && belongs(x, br.bottom - 1))
+            && (br.top..br.bottom)
+                .step_by(32)
+                .all(|y| belongs(br.left, y) && belongs(br.right - 1, y))
     };
     // 仅从已确认归属的可见头像小区域取图。被遮挡时暂缓，不调用跨进程打印。
     if exposed() {
@@ -1659,16 +1709,7 @@ unsafe fn capture_avatar_from_rect(
                     && exposed();
                 let result = if ok {
                     let pixels = std::slice::from_raw_parts(bits, (sw * sh * 4) as usize);
-                    extract_avatar(
-                        pixels,
-                        sw as usize,
-                        sh as usize,
-                        0,
-                        0,
-                        sw as usize,
-                        sh as usize,
-                        kind,
-                    )
+                    inspect(pixels, sw as usize, sh as usize)
                 } else {
                     None
                 };
@@ -1686,7 +1727,7 @@ unsafe fn capture_avatar_from_rect(
     None
 }
 
-// 仅通过 Windows 标准 UIA 读取窗口左上角头像按钮的公开 Name 与头像小区域，绝不读进程内存或聊天内容。
+// 仅通过 Windows 标准 UIA 定位窗口左上角头像按钮，只同步头像，绝不读进程内存或聊天内容。
 unsafe fn probe_account(
     uia: &windows::Win32::UI::Accessibility::IUIAutomation,
     hwnd: HWND,
@@ -1698,32 +1739,51 @@ unsafe fn probe_account(
     let root = uia
         .ElementFromHandle(windows::Win32::Foundation::HWND(hwnd))
         .ok()?;
-    let target = find_by_str_prop(uia, &root, UIA_ClassNamePropertyId, "mmui::ContactHeadView")?;
-    if target.CurrentProcessId().ok()? != root.CurrentProcessId().ok()? {
-        return None;
-    }
-    let avatar_rect = target.CurrentBoundingRectangle().ok()?;
-    let tl = avatar_offset(hwnd, avatar_rect)?;
-    let account = target
-        .CurrentName()
-        .ok()
-        .and_then(|s| parse_account_name(&s.to_string()));
-    if !want_avatar || !allow_screen {
-        return account.map(|name| (Some(name), None));
-    }
-    let avatar = capture_avatar_from_rect(hwnd, kind, avatar_rect, tl);
-    if avatar.is_some()
-        && (target.CurrentBoundingRectangle().ok()? != avatar_rect
-            || parse_account_name(&target.CurrentName().ok()?.to_string()) != account)
+    let mut pid = 0;
+    if GetWindowThreadProcessId(hwnd, &mut pid) == 0 || root.CurrentProcessId().ok()? as u32 != pid
     {
         return None;
     }
-    if account.is_none() && avatar.is_none() {
+    // ContactHeadView can also appear in the chat pane. Never substitute the
+    // first contact's name for the user's when the navigation item is absent.
+    let mut class = variant_bstr("mmui::ContactHeadView");
+    let cond = uia.CreatePropertyCondition(UIA_ClassNamePropertyId, &class);
+    let _ = windows::Win32::System::Variant::VariantClear(&mut class);
+    let controls = root
+        .FindAll(
+            windows::Win32::UI::Accessibility::TreeScope_Descendants,
+            &cond.ok()?,
+        )
+        .ok()?;
+    let mut own = None;
+    for i in 0..controls.Length().ok()?.min(24) {
+        let Ok(control) = controls.GetElement(i) else {
+            continue;
+        };
+        if control.CurrentProcessId().ok() != Some(pid as i32) {
+            continue;
+        }
+        let Ok(rect) = control.CurrentBoundingRectangle() else {
+            continue;
+        };
+        let Some(offset) = avatar_offset(hwnd, rect) else {
+            continue;
+        };
+        if own.is_some() {
+            return None;
+        }
+        own = Some((control, rect, offset));
+    }
+    let (target, avatar_rect, tl) = own?;
+    if !want_avatar || !allow_screen {
         return None;
     }
-    Some((account, avatar))
+    let avatar = capture_avatar_from_rect(hwnd, kind, avatar_rect, tl)?;
+    if target.CurrentBoundingRectangle().ok()? != avatar_rect {
+        return None;
+    }
+    Some((None, Some(avatar)))
 }
-
 unsafe fn find_by_str_prop(
     uia: &windows::Win32::UI::Accessibility::IUIAutomation,
     el: &windows::Win32::UI::Accessibility::IUIAutomationElement,
@@ -2295,31 +2355,70 @@ unsafe fn focus_unread_with_retry(
     None
 }
 
+pub(crate) unsafe fn automation() -> Option<windows::Win32::UI::Accessibility::IUIAutomation> {
+    use windows::core::Interface;
+    use windows::Win32::{
+        System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER},
+        UI::Accessibility::{CUIAutomation, CUIAutomation8, IUIAutomation, IUIAutomation2},
+    };
+    let uia = CoCreateInstance::<_, IUIAutomation>(&CUIAutomation8, None, CLSCTX_INPROC_SERVER)
+        .or_else(|_| CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER))
+        .ok()?;
+    if let Ok(options) = uia.cast::<IUIAutomation2>() {
+        let _ = options.SetConnectionTimeout(650);
+        let _ = options.SetTransactionTimeout(500);
+    }
+    Some(uia)
+}
+
+pub(crate) unsafe fn navigation_badge(
+    uia: Option<&windows::Win32::UI::Accessibility::IUIAutomation>,
+    hwnd: HWND,
+    pid: u32,
+    allow_rail: bool,
+    templates: &mut Option<badge::Templates>,
+) -> Option<badge::Observation> {
+    let value = uia.and_then(|api| nav::tab_badge(api, hwnd, pid));
+    if !allow_rail || matches!(value, Some(badge::Badge::Count(_))) {
+        return value.map(badge::Observation::Tab);
+    }
+    // Qt's translucent profile popup covers part of the red counter. While
+    // it is open a partial frame must not become a read receipt or a dot.
+    let active = GetForegroundWindow();
+    let mut foreground_pid = 0;
+    if !active.is_null()
+        && active != hwnd
+        && GetWindowThreadProcessId(active, &mut foreground_pid) != 0
+        && foreground_pid == pid
+    {
+        return None;
+    }
+    rail::visible_badge(hwnd, pid, templates)
+        .map(badge::Observation::Rail)
+        .or_else(|| value.map(badge::Observation::Tab))
+}
+
 pub fn account_worker(host: HWND) -> (SyncSender<UiaRequest>, Receiver<AccountResult>) {
     let owner = host as usize;
     let (tx, rx) = mpsc::sync_channel::<UiaRequest>(32);
     let (out_tx, out_rx) = mpsc::channel::<AccountResult>();
     std::thread::spawn(move || unsafe {
-        use windows::Win32::System::Com::{
-            CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
-            COINIT_MULTITHREADED,
-        };
-        use windows::Win32::UI::Accessibility::{CUIAutomation, IUIAutomation};
+        use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
         // 空启动或没有任何可探测账号时，不加载 UI Automation 组件。
         let Ok(first) = rx.recv() else { return };
         let init = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
-        let uia =
-            CoCreateInstance::<_, IUIAutomation>(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok();
+        let mut uia = automation();
         let mut templates: Option<badge::Templates> = None;
         let mut last_focused: std::collections::HashMap<(usize, u64), usize> =
             std::collections::HashMap::new();
         for job in std::iter::once(first).chain(rx) {
-            let Some(ref uia) = uia else {
-                continue;
-            };
+            if uia.is_none() {
+                uia = automation();
+            }
             match job {
                 UiaRequest::ProbeAccount {
                     id,
+                    generation,
                     avatar_at,
                     allow_screen,
                     hwnd,
@@ -2334,12 +2433,23 @@ pub fn account_worker(host: HWND) -> (SyncSender<UiaRequest>, Receiver<AccountRe
                     {
                         continue;
                     }
-                    if let Some((account, avatar)) =
-                        probe_account(uia, hwnd_ptr, kind, avatar_at.is_some(), allow_screen)
+                    if let Some((account, avatar)) = uia
+                        .as_ref()
+                        .and_then(|api| {
+                            probe_account(api, hwnd_ptr, kind, avatar_at.is_some(), allow_screen)
+                        })
+                        .or_else(|| {
+                            if allow_screen && avatar_at.is_some() {
+                                rail::avatar(hwnd_ptr, pid).map(|a| (None, Some(a)))
+                            } else {
+                                None
+                            }
+                        })
                     {
                         if out_tx
                             .send(AccountResult {
                                 id,
+                                generation,
                                 avatar_at,
                                 hwnd,
                                 pid,
@@ -2364,6 +2474,9 @@ pub fn account_worker(host: HWND) -> (SyncSender<UiaRequest>, Receiver<AccountRe
                     if !focus_gen_active(cancel_gen) {
                         continue;
                     }
+                    let Some(ref uia) = uia else {
+                        continue;
+                    };
                     let prev = last_focused.get(&(hwnd, generation)).copied();
                     match focus_unread_with_retry(
                         uia,
@@ -2447,13 +2560,43 @@ fn sidebar_uses_note_then_verified_nickname_then_number() {
 }
 
 #[test]
-fn account_name_parsing_only_accepts_single_line_nicknames() {
-    assert_eq!(
-        parse_account_name(" Alice ").as_deref(),
-        Some("wechat:account:Alice")
+fn simultaneous_unread_sources_do_not_cancel_each_other() {
+    use badge::{Badge, Observation::*};
+    let mut a = crate::test_client(1);
+    a.embedded = Some(Embedded {
+        pane: null_mut(),
+        surface: null_mut(),
+        parked: false,
+        attached_at: 0,
+        orig_parent: null_mut(),
+        was_visible: false,
+        placement: WINDOWPLACEMENT::default(),
+        style: 0,
+        exstyle: 0,
+        last_screen_pos: Cell::new(None),
+    });
+    a.observe(Rail(Badge::Dot));
+    assert!(crate::ui::ItemView::from(&a).status.contains("有未读"));
+    a.set_count(3);
+    a.acknowledge();
+    assert!(
+        !a.observe(Tab(Badge::Count(3))).1,
+        "same number is not new mail"
     );
-    assert_eq!(parse_account_name("   "), None);
-    assert_eq!(parse_account_name("Alice\nchat"), None);
+    assert!(a.pending.is_none());
+    assert!(crate::ui::ItemView::from(&a).status.contains("3 条未读"));
+    a.set_tray_flash(true);
+    a.set_count(0);
+    a.observe(Tab(Badge::None));
+    assert!(a.unread() && a.pending.is_some());
+    a.set_tray_flash(false);
+    assert!(!a.unread() && a.pending.is_none());
+    a.observe(Rail(Badge::Count(2)));
+    a.acknowledge();
+    a.set_count(2);
+    assert!(a.pending.is_none(), "late title repeats a visible count");
+    a.set_count(3);
+    assert!(a.pending.is_some());
 }
 
 #[test]

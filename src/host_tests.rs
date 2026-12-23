@@ -33,7 +33,7 @@ fn private_host_tracks_update_events_and_rail_focus() {
             Settings::default(),
             Default::default(),
         );
-        assert!(app.sampler.is_none());
+        assert_eq!(app.sampler.source, badge::Source::Navigation);
         focus_and_filter(&mut app);
         check_notifications(&mut app);
         download_events(&mut app);

@@ -12,14 +12,13 @@ use std::{
 const REFRESH: Duration = Duration::from_secs(120);
 
 pub fn recheck(c: &mut Client, now: Instant) {
-    c.next_name_at = Some(now);
     c.avatar_probe_at = Some(now);
     c.account_probes = 0;
 }
 
 pub fn edit(c: &mut Client, settings: &mut Settings) -> bool {
     c.edited = true;
-    if c.account.is_none() || c.ambiguous {
+    if c.ambiguous || (c.account.is_none() && c.key.is_empty()) {
         return false;
     }
     settings.set_note(c, &c.note);
@@ -103,7 +102,6 @@ pub fn apply(
             change.identity = true;
             change.save = bind(clients, i, settings, account);
         }
-        clients[i].next_name_at = Some(now + REFRESH);
     } else if clients[i].account.is_some() {
         // Never replace a known person's portrait with an unidentified sample.
         return change;
@@ -116,7 +114,7 @@ pub fn apply(
             change.avatar = true;
         }
     }
-    if c.account.is_some() && (c.account_avatar.is_some() || c.badge_mode != BadgeMode::Account) {
+    if c.account_avatar.is_some() || c.badge_mode != BadgeMode::Account {
         c.account_probes = 0;
     }
     change
@@ -201,7 +199,10 @@ mod tests {
         let now = Instant::now();
         assert!(!profile_due(&cs[0], now, true));
         recheck(&mut cs[0], now);
-        assert!(profile_due(&cs[0], now, true));
+        assert!(
+            !profile_due(&cs[0], now, true),
+            "local icons do not need avatar scans"
+        );
         identify(&mut cs, 0, "B", &mut s);
         assert_eq!(cs[0].name(), "B");
         assert_eq!(cs[0].badge_mode, BadgeMode::Account);
