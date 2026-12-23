@@ -153,7 +153,30 @@ unsafe extern "system" fn mock_sub_proc(w: HWND, m: u32, wp: usize, lp: isize) -
     }
 }
 
+unsafe extern "system" fn mock_tab_proc(w: HWND, m: u32, wp: usize, lp: isize) -> isize {
+    let owner = GetParent(w);
+    if !owner.is_null() && !GetPropW(owner, w!("WEDOCK_TRACK_DOCK")).is_null() {
+        match m {
+            WM_LBUTTONDOWN | WM_LBUTTONUP | WM_LBUTTONDBLCLK | BM_CLICK => {
+                SetPropW(owner, w!("WEDOCK_CLICK_SEEN"), 1 as HANDLE);
+            }
+            WM_PRINT | WM_PRINTCLIENT => {
+                SetPropW(owner, w!("WEDOCK_PRINT_SEEN"), 1 as HANDLE);
+            }
+            _ => {}
+        }
+    }
+    DefWindowProcW(w, m, wp, lp)
+}
+
 unsafe extern "system" fn mock_proc(w: HWND, m: u32, wp: usize, lp: isize) -> isize {
+    if matches!(
+        m,
+        WM_LBUTTONDOWN | WM_LBUTTONUP | WM_LBUTTONDBLCLK | BM_CLICK
+    ) && !GetPropW(w, w!("WEDOCK_TRACK_DOCK")).is_null()
+    {
+        SetPropW(w, w!("WEDOCK_CLICK_SEEN"), 1 as HANDLE);
+    }
     if matches!(m, WM_SIZE | WM_PRINT | WM_PRINTCLIENT)
         && !GetPropW(w, w!("WEDOCK_TRACK_DOCK")).is_null()
     {
@@ -175,6 +198,16 @@ unsafe extern "system" fn mock_proc(w: HWND, m: u32, wp: usize, lp: isize) -> is
             DefWindowProcW(w, m, wp, lp)
         }
         MOCK_ACTIVE_STATE => GetPropW(w, w!("WEDOCK_ACT")) as isize,
+        MOCK_STALL => {
+            // Block only this mock's message pump; always recover if the test aborts.
+            let end = Instant::now() + Duration::from_secs(12);
+            SetPropW(w, w!("WEDOCK_STALLED"), 1 as HANDLE);
+            while Instant::now() < end && !GetPropW(w, w!("WEDOCK_STALLED")).is_null() {
+                thread::sleep(Duration::from_millis(20));
+            }
+            RemovePropW(w, w!("WEDOCK_STALLED"));
+            0
+        }
         WM_CANCELMODE => {
             let cnt = (GetPropW(w, w!("WEDOCK_CANCEL_CNT")) as usize).saturating_add(1);
             SetPropW(w, w!("WEDOCK_CANCEL_CNT"), cnt as HANDLE);
@@ -526,7 +559,7 @@ unsafe extern "system" fn mock_proc(w: HWND, m: u32, wp: usize, lp: isize) -> is
                 SetPropW(w, w!("WEDOCK_WX_PAGE"), wp as HANDLE);
                 let tab_cls = w!("mmui::XTabBarItem");
                 let twc = WNDCLASSW {
-                    lpfnWndProc: Some(DefWindowProcW),
+                    lpfnWndProc: Some(mock_tab_proc),
                     hInstance: inst,
                     lpszClassName: tab_cls,
                     ..Default::default()

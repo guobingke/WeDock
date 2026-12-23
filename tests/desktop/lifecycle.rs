@@ -198,6 +198,9 @@ unsafe fn notification_routes(host: HWND, first: HWND, second: HWND) {
     });
     attention(second);
     assert_eq!(total_unread(), 1);
+    wait_for("minimized taskbar receives attention request", || {
+        pulse_state() & 4 != 0
+    });
     send(host, WM_SYSCOMMAND, SC_RESTORE as usize, 0);
     wait_for("taskbar restore keeps current first", || {
         IsIconic(host) == 0 && current() == 0 && in_host(host, first)

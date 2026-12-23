@@ -14,11 +14,11 @@ fn sidebar_uses_each_visible_accounts_own_avatar() {
         send(wb, MOCK_ACCOUNT, 2, 0xed1818);
         let app = spawn(exe, "", label);
         let host = find(&app, w!("WeDock.Host"));
-        wait_for("attached and named", || {
+        wait_for("attached with manual labels", || {
             list_count(host) == 2
                 && GetAncestor(wa, GA_ROOT) == host
                 && GetAncestor(wb, GA_ROOT) == host
-                && (0..2).all(|i| matches!(item_name(host, i).as_str(), "Alice" | "Bob"))
+                && (0..2).all(|i| item_name(host, i).starts_with("微信 "))
         });
         for guest in [wa, wb] {
             let idx = usize::from(send(host, QUERY_STATE, 7, 0) != guest as usize);
@@ -57,7 +57,7 @@ unsafe fn avatar_matches(host: HWND, idx: usize, alice: HWND) -> bool {
     };
     let correct = count(color);
     let other = count(wrong);
-    if item_name(host, idx) != name || correct < 100 || other > 0 {
+    if !item_name(host, idx).starts_with("微信 ") || correct < 100 || other > 0 {
         return false;
     }
     println!("row {idx}: {name}, matching pixels={correct}, wrong pixels={other}");
@@ -67,7 +67,7 @@ unsafe fn avatar_matches(host: HWND, idx: usize, alice: HWND) -> bool {
 // Two different UIA providers on a private desktop; WeDock must not consult
 // the active user's desktop, nor confuse a nickname with a conversation.
 #[test]
-fn profile_names_are_read_while_attached_and_follow_rail_order() {
+fn manual_labels_override_provider_and_follow_window_on_restart() {
     test_desktop("identity", |exe, mock, label| unsafe {
         let a = spawn(mock, "--exact mock_window", label);
         let wa = find(&a, w!("Qt51514QWindowIcon"));
@@ -81,18 +81,20 @@ fn profile_names_are_read_while_attached_and_follow_rail_order() {
                 && GetAncestor(wb, GA_ROOT) == host
         });
         let original = active_idx(host);
+        let labels = [item_name(host, 0), item_name(host, 1)];
+        let first = send(host, QUERY_STATE, 7, 0);
         send(wa, MOCK_ACCOUNT, 1, 0x1818ed);
         send(wb, MOCK_ACCOUNT, 2, 0xed1818);
         let names_match = || {
             (0..2).all(|idx| {
                 let w = send(host, QUERY_STATE, 7, idx as isize) as HWND;
-                let name = if w == wa { "Alice" } else { "Bob" };
-                item_name(host, idx) == name
+                item_name(host, idx) == labels[usize::from(w as usize != first)]
             })
         };
-        wait_for(
-            "nickname providers discovered after initial docking",
-            names_match,
+        thread::sleep(Duration::from_millis(2500));
+        assert!(
+            names_match(),
+            "provider names must not change manual labels"
         );
         assert_eq!(
             active_idx(host),
@@ -107,7 +109,13 @@ fn profile_names_are_read_while_attached_and_follow_rail_order() {
         let idx = usize::from(send(host, QUERY_STATE, 7, 0) != wa as usize);
         send(host, WM_APP + 4, idx, 0);
         wait_for("first account selected", || in_host(host, wa));
-        for (note, expected) in [("工作", "工作"), ("   ", "Alice")] {
+        let fallback = item_name(host, idx);
+        let other = item_name(host, 1 - idx);
+        for (note, expected) in [
+            ("工作", "工作"),
+            ("   ", fallback.as_str()),
+            ("生活", "生活"),
+        ] {
             PostMessageW(host, WM_COMMAND, 105, 0);
             let mut dialog = null_mut();
             wait_for("rename dialog", || {
@@ -121,18 +129,27 @@ fn profile_names_are_read_while_attached_and_follow_rail_order() {
                 utf(note).as_ptr() as _,
             );
             send(dialog, WM_COMMAND, IDOK as usize, 0);
-            wait_for("manual note overrides nickname unless blank", || {
+            wait_for("blank resets to number", || {
                 IsWindow(dialog) == 0 && item_name(host, idx) == expected
             });
-            assert_eq!(item_name(host, 1 - idx), "Bob");
+            assert_eq!(item_name(host, 1 - idx), other);
             let settings: serde_json::Value =
                 serde_json::from_slice(&fs::read(exe.with_extension("json")).unwrap()).unwrap();
-            let saved = &settings["notes"]["wechat:account:Alice"];
-            assert_eq!(saved.as_str(), (expected == "工作").then_some(expected));
+            assert_eq!(settings["order"][idx][1].as_str(), Some(note.trim()));
+            assert!(!settings.to_string().contains("Alice"));
         }
         send(host, WM_COMMAND, 202, 0);
         assert_eq!(WaitForSingleObject(app.0.hProcess, 4000), WAIT_OBJECT_0);
         assert!(GetParent(wa).is_null() && GetParent(wb).is_null());
+        let again = spawn(exe, "", label);
+        let host = find(&again, w!("WeDock.Host"));
+        wait_for("manual note restored on its original window", || {
+            list_count(host) == 2
+                && item_name(host, idx) == "生活"
+                && send(host, QUERY_STATE, 7, idx as _) == wa as usize
+        });
+        send(host, WM_COMMAND, 202, 0);
+        assert_eq!(WaitForSingleObject(again.0.hProcess, 4000), WAIT_OBJECT_0);
         drop((a, b));
         let _ = fs::remove_file(exe.with_extension("json"));
     });

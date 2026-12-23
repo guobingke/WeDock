@@ -1,6 +1,94 @@
 use super::*;
 
 #[test]
+fn unread_tab_alone_filters_and_switches_without_opening_a_chat() {
+    test_desktop("wx-tab-unread", |exe, mock, label| unsafe {
+        let a = spawn(mock, "--exact mock_window", label);
+        let b = spawn(mock, "--exact mock_window", label);
+        let first = find(&a, w!("Qt51514QWindowIcon"));
+        let second = find(&b, w!("Qt51514QWindowIcon"));
+        for wx in [first, second] {
+            SetPropW(wx, w!("WEDOCK_TRACK_DOCK"), 1 as HANDLE);
+            // Contacts page: a real UIA-visible chat tab and no session list.
+            send(wx, MOCK_SESSIONS, 4, 0);
+        }
+        let tab = GetPropW(second, w!("WEDOCK_TAB")) as HWND;
+        assert_eq!(GetParent(tab), second);
+        let app = spawn(exe, "", label);
+        let host = find(&app, w!("WeDock.Host"));
+        wait_for("both attached", || {
+            GetAncestor(first, GA_ROOT) == host && GetAncestor(second, GA_ROOT) == host
+        });
+        let idx = usize::from(send(host, QUERY_STATE, 7, 0) != first as usize);
+        send(host, WM_APP + 4, idx, 0);
+        wait_for("first foreground", || {
+            in_host(host, first) && !in_host(host, second)
+        });
+        let total = || send(host, WM_APP + 7, 0, 0) >> 8;
+        assert_eq!(total(), 0);
+        // Only the tab changes. No title suffix, pixel badge, tray event or chat contents.
+        assert_ne!(send(tab, WM_SETTEXT, 0, w!("微信 3") as _), 0);
+        wait_for("background UIA chat tab contributes three unread", || {
+            total() == 3
+        });
+        assert!(in_host(host, first));
+        send(host, WM_COMMAND, 112, 0);
+        wait_for("only the unread account remains", || {
+            list_count(host) == 1 && send(host, QUERY_STATE, 7, 0) == second as usize
+        });
+        assert!(
+            in_host(host, first),
+            "filtering must not change the active account"
+        );
+        send(host, WM_COMMAND, 113, 0);
+        wait_for("next unread activates the background account", || {
+            in_host(host, second)
+        });
+        assert_eq!(total(), 3, "selecting the account must not mark it read");
+        let first_tab = GetPropW(first, w!("WEDOCK_TAB")) as HWND;
+        let row_count = |row| send(host, QUERY_STATE, 9, row);
+        assert_ne!(send(first_tab, WM_SETTEXT, 0, w!("微信 2") as _), 0);
+        wait_for("simultaneous unread on two accounts", || {
+            list_count(host) == 2 && total() == 5
+        });
+        assert_eq!(
+            (row_count(idx as isize), row_count((1 - idx) as isize)),
+            (2, 3)
+        );
+        send(host, WM_COMMAND, 113, 0);
+        wait_for("jump to first without clearing either", || {
+            in_host(host, first) && total() == 5
+        });
+        assert_ne!(send(tab, WM_SETTEXT, 0, w!("微信 4") as _), 0);
+        wait_for("background increment renews attention", || {
+            total() == 6 && send(host, WM_APP + 7, 0, 0) & 1 == 1
+        });
+        assert_ne!(send(first_tab, WM_SETTEXT, 0, w!("微信") as _), 0);
+        wait_for("second count survives first being read", || {
+            total() == 4 && list_count(host) == 1 && row_count(0) == 4
+        });
+        send(host, WM_COMMAND, 113, 0);
+        wait_for("back to second", || in_host(host, second));
+        assert_ne!(send(tab, WM_SETTEXT, 0, w!("微信") as _), 0);
+        wait_for("read state removes badge and filtered account", || {
+            total() == 0 && list_count(host) == 0
+        });
+        send(host, WM_COMMAND, 112, 0);
+        wait_for("both accounts restored", || list_count(host) == 2);
+        for wx in [first, second] {
+            assert_eq!(GetWindowTextLengthW(wx), 2);
+            assert_eq!(GetPropW(wx, w!("WEDOCK_WX_PAGE")) as usize, 4);
+            assert_eq!(send(wx, MOCK_LAST_SESSION, 0, 0), 0);
+            assert!(GetPropW(wx, w!("WEDOCK_CLICK_SEEN")).is_null());
+            assert!(GetPropW(wx, w!("WEDOCK_PRINT_SEEN")).is_null());
+        }
+        send(host, WM_COMMAND, 202, 0);
+        assert_eq!(WaitForSingleObject(app.0.hProcess, 4000), WAIT_OBJECT_0);
+        drop((a, b));
+    });
+}
+
+#[test]
 fn next_unread_cycles_accounts_without_session_automation() {
     test_desktop("wx-next", |exe, mock, label| unsafe {
         let a = spawn(mock, "--exact mock_window", label);

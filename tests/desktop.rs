@@ -43,9 +43,12 @@ const MOCK_MOVE_INFO: u32 = WM_APP + 12;
 const MOCK_NCHITTEST_COUNT: u32 = WM_APP + 13;
 const MOCK_CANCEL_COUNT: u32 = WM_APP + 16;
 const MOCK_DELAY_POS: u32 = WM_APP + 17;
+const MOCK_STALL: u32 = WM_APP + 300;
 
 #[path = "desktop/bench.rs"]
 mod bench;
+#[path = "desktop/regressions.rs"]
+mod regressions;
 #[path = "desktop/wechat_compat.rs"]
 mod wechat_compat;
 

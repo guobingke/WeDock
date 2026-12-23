@@ -52,9 +52,9 @@ unsafe fn gallery_frame(host: HWND, guest: HWND, name: &str) {
 // There is no physical screen on the private desktop. Use the normal local
 // avatar option and the same artwork that the guest paints for each account.
 // The profile keys intentionally rely on the app recognizing the UIA names.
-unsafe fn demo_profiles(output: &Path) -> serde_json::Value {
+unsafe fn demo_profiles(output: &Path, keys: &[String]) -> serde_json::Value {
     let mut profiles = serde_json::json!({});
-    for (index, name) in NAMES.iter().enumerate() {
+    for (index, key) in keys.iter().enumerate() {
         let id = index + 3;
         let path = output.join(format!("profile-{id}.bmp"));
         let bounds = RECT {
@@ -70,7 +70,7 @@ unsafe fn demo_profiles(output: &Path) -> serde_json::Value {
             }
             .avatar(0, 0, 128, id);
         });
-        profiles[format!("wechat:account:{name}")] = serde_json::json!({
+        profiles[key.as_str()] = serde_json::json!({
             "mode": "local", "avatar_path": path
         });
     }
@@ -84,10 +84,34 @@ fn screenshots() {
     test_desktop("gallery", |exe, mock, label| unsafe {
         let dpi = GetDpiForSystem().max(96) as i32;
         let px = |dip| (dip * dpi + 48) / 96;
+        let mut accounts = Vec::new();
+        let mut keys = Vec::new();
+        for profile in 3..=5 {
+            let process = spawn(mock, "--exact mock_window", label);
+            let wx = find(&process, w!("Qt51514QWindowIcon"));
+            display_demo(wx, profile, false);
+            send(wx, MOCK_ACCOUNT, profile, 0);
+            let mut start = FILETIME::default();
+            assert_ne!(
+                GetProcessTimes(
+                    process.0.hProcess,
+                    &mut start,
+                    &mut FILETIME::default(),
+                    &mut FILETIME::default(),
+                    &mut FILETIME::default()
+                ),
+                0
+            );
+            keys.push(format!(
+                "{}-{:08x}{:08x}",
+                process.0.dwProcessId, start.dwHighDateTime, start.dwLowDateTime
+            ));
+            accounts.push((process, wx, profile));
+        }
         let cfg = serde_json::json!({
             "theme":205,"auto_check_update":false,"auto_attach_authorized":true,
-            "profiles":demo_profiles(&output),
-            "order":NAMES.map(|name| (format!("wechat:account:{name}"), "")),
+            "profiles":demo_profiles(&output,&keys),
+            "order":keys.iter().zip(NAMES).collect::<Vec<_>>(),
             "window":[40,40,40+px(1184),40+px(752)]
         });
         fs::write(
@@ -95,14 +119,6 @@ fn screenshots() {
             serde_json::to_vec(&cfg).unwrap(),
         )
         .unwrap();
-        let mut accounts = Vec::new();
-        for profile in 3..=5 {
-            let process = spawn(mock, "--exact mock_window", label);
-            let wx = find(&process, w!("Qt51514QWindowIcon"));
-            display_demo(wx, profile, false);
-            send(wx, MOCK_ACCOUNT, profile, 0);
-            accounts.push((process, wx, profile));
-        }
         let app = spawn(exe, "", label);
         let host = find(&app, w!("WeDock.Host"));
         wait_for("three demo profiles", || {
@@ -116,7 +132,7 @@ fn screenshots() {
             .find(|&i| send(host, QUERY_STATE, 7, i as isize) == wx as usize)
             .unwrap();
         send(host, WM_APP + 4, i, 0);
-        wait_for("synthetic UIA names", || {
+        wait_for("manual labels", || {
             (0..3).all(|i| item_name(host, i) == NAMES[i])
         });
         send(accounts[1].1, WM_SETTEXT, 0, w!("微信 (3)") as _);

@@ -29,11 +29,11 @@ fn rail_pin_edit_filter_and_theme_keep_the_correct_account() {
         send(wb, MOCK_ACCOUNT, 2, 0xed1818);
         let app = spawn(exe, "", label);
         let host = find(&app, w!("WeDock.Host"));
-        wait_for("two identified guests", || {
+        wait_for("two numbered guests", || {
             list_count(host) == 2
                 && GetAncestor(wa, GA_ROOT) == host
                 && GetAncestor(wb, GA_ROOT) == host
-                && (0..2).all(|i| matches!(item_name(host, i).as_str(), "Alice" | "Bob"))
+                && (0..2).all(|i| item_name(host, i).starts_with("微信 "))
         });
         let guest = |i| send(host, QUERY_STATE, 7, i) as HWND;
         let original = guest(active_idx(host));
@@ -71,11 +71,11 @@ fn rail_pin_edit_filter_and_theme_keep_the_correct_account() {
         });
         let config: serde_json::Value =
             serde_json::from_slice(&fs::read(exe.with_extension("json")).unwrap()).unwrap();
-        let account = format!("wechat:account:{name}");
-        let profile = &config["profiles"][account.as_str()];
+        let account = config["order"][0][0].as_str().unwrap();
+        let profile = &config["profiles"][account];
         assert_eq!(profile["mode"], "initial");
         assert_eq!(profile["tone"], 3);
-        assert_eq!(config["notes"][account.as_str()], "项目组");
+        assert_eq!(config["order"][0][1], "项目组");
         assert_eq!(config["auto_check_update"], false);
 
         send(host, WM_COMMAND, 112, 0);
