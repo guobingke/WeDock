@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <strong>v1.0.4 正式版</strong> · Windows 11 x64 · MIT License
+  <strong>v1.0.7 开发版</strong> · Windows 11 x64 · MIT License
 </p>
 
 ---
@@ -18,9 +18,11 @@ WeDock 将同一桌面中已登录的微信主窗口收拢到带侧栏的原生�
 
 ## 下载与升级
 
-- **首次使用**：[下载 Windows x64 便携包](https://github.com/guobingke/WeDock/releases/download/v1.0.4/WeDock-v1.0.4-windows-x64.zip)，解压到可写目录，运行 `WeDock.exe`。
-- **从旧版升级**：从托盘退出 WeDock，备份同目录的 `WeDock.json`，然后用[新版 WeDock.exe](https://github.com/guobingke/WeDock/releases/download/v1.0.4/WeDock.exe) 替换旧程序。无需退出微信。
-- [版本说明与 SHA-256 校验文件](https://github.com/guobingke/WeDock/releases/tag/v1.0.4)
+- **首次使用**：[进入最新正式版下载页](https://github.com/guobingke/WeDock/releases/latest)，选择 Windows x64 便携包，解压到可写目录，运行 `WeDock.exe`。
+- **从旧版升级**：从托盘退出 WeDock，备份同目录的 `WeDock.json`，然后用[新版 WeDock.exe](https://github.com/guobingke/WeDock/releases/latest/download/WeDock.exe) 替换旧程序。无需退出微信。
+- [版本说明与 SHA-256 校验文件](https://github.com/guobingke/WeDock/releases/latest)
+
+以上链接始终指向已发布的正式版，不一定包含本页开发版功能。自动更新要求有效的 SHA-256 摘要；缺少摘要时请从发布页手动下载并核验。
 
 ## 界面预览
 
@@ -44,13 +46,14 @@ WeDock 将同一桌面中已登录的微信主窗口收拢到带侧栏的原生�
 2. **首次取头像**：多账号接入后可依次切换并等几秒，目标微信左上角头像区域可见且无遮挡时自动读取。
 3. **操作与标识**：支持拖拽排序、右键「移到首位」、收展侧栏与「跟随系统 / 浅色 / 深色」主题；右键账号或按 `F2` 可改备注（最多 16 字符，留空显示编号）并切换头像模式（使用头像 / 备注首字配 6 色色盘 / 本地头像）。
 4. **未读提醒与跳转**：
-   - 提醒覆盖侧栏、系统托盘及后台任务栏请求闪烁；有数字时显示具体条数，纯红点显示「有未读」。
-   - 默认兼容模式（`wechat_compat=true`）不打印窗口、不代点，除标题、系统通知和可确定归属的托盘提醒外，还结合只读 UIA 聊天导航标签及无遮挡时聊天导航图标/会话头像角标窄条红点采样；无后台信号时只保留最近可见结果，不保证实时，遮挡或后台且微信无公开控件时可能漏报。
+   - 收到控件变化或系统提醒时，合并 32 ms 内的事件并优先刷新对应账号；消息活跃时约每 150 ms 复查，空闲时约每 640 ms 复查。只统计聊天导航或标题中的数字，不把图标闪动当成消息。
+   - 账号状态保持「微信 · 已接入」，未读数显示在头像右上角。新消息到达时托盘原图闪动，不叠加感叹号。免打扰、服务号和发现等纯红点不计入未读。
+   - 默认兼容模式（`wechat_compat=true`）优先读取聊天导航数字，不点击会话。接入多个账号且开启 `background_badges` 时，后台窗口和最小化、收进托盘时的选中窗口可以使用独立的屏幕外容器。导航标签为空或只写着「微信」时，软件和硬件渲染都能回退到 `PrintWindow` 核对聊天图标，不保存图像。无有效画面时不据此清零。单账号不离屏；遇到兼容问题，可在退出后把 `WeDock.json` 中的 `background_badges` 设为 `false` 关闭离屏回退。
    - 「只看未读」过滤列表；默认模式「下一个未读」按侧栏顺序循环切有未读账号，不点击会话、不按未读数排序；托盘未读直达按未读数优先。关闭兼容模式（`wechat_compat=false`）后会额外读取会话列表可访问性标签与窗口画面用于定位及角标采样。
 
 ### 侧栏快捷键
 
-点击侧栏的折叠按钮或未读筛选按钮可将焦点移回侧栏，按 Tab 可移动到账号行。快捷键只在侧栏生效，按 Esc 或点击聊天区可将焦点交回微信。
+点击侧栏的未读筛选按钮可将焦点移回侧栏，按 Tab 可移动到账号行。快捷键只在侧栏生效，按 Esc 或点击聊天区可将焦点交回微信。
 
 | 功能 | 快捷键 | 功能 | 快捷键 |
 | :--- | :--- | :--- | :--- |
@@ -88,14 +91,14 @@ WeDock 将同一桌面中已登录的微信主窗口收拢到带侧栏的原生�
 # Release 构建（输出 target\release\WeDock.exe）
 cargo build --release --locked
 
-# 单元测试与隔离桌面集成测试（建议单线程，不触碰真实微信）
-cargo test --release --locked -- --test-threads=1
+# 隔离桌面测试专用构建，包含测试消息接口，禁止用于分发。与上面正式产物分目录。
+cargo test --release --locked --features desktop-tests --target-dir target/qa -- --test-threads=1
 
 # 头像测试：隔离桌面用模拟窗口绘制替代物理屏幕输入，其余识别与渲染链路真实执行
 powershell -ExecutionPolicy Bypass -File tests/desktop/avatars.ps1
 
 # 可选：隔离桌面性能自测（#[ignore]）
-cargo test --release --locked --test desktop bench::two_wechat -- --ignored --exact --nocapture --test-threads=1
+cargo test --release --locked --features desktop-tests --target-dir target/qa --test desktop bench::two_wechat -- --ignored --exact --nocapture --test-threads=1
 ```
 
 ## 来源与许可
