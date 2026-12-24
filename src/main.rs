@@ -34,6 +34,7 @@ mod notify;
 mod ui;
 mod updater;
 mod wechat_close;
+mod wechat_escape;
 
 fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain([0]).collect()
@@ -876,6 +877,7 @@ impl App {
             return;
         }
         self.hover_card.hide();
+        wechat_escape::release(self.host);
         self.pending_modal = Some(modal);
         PostMessageW(self.host, MODAL_TRIGGER, 0, 0);
     }
@@ -3172,6 +3174,26 @@ impl App {
             .unwrap_or_else(|| hit(&self.current_layout()))
     }
 
+    unsafe fn close_host(&mut self, from_escape: bool) {
+        let w = self.host;
+        wechat_escape::release(w);
+        self.save_window_rect();
+        self.pulse.sync_attention(w, false);
+        if self.tray && desktop::tray(w, NIM_MODIFY, self.unread(), self.pulse.icon()) {
+            self.clear_toast();
+            if GetFocus() != w {
+                SetFocus(w);
+            }
+            self.deactivate_all();
+            ShowWindow(w, SW_HIDE);
+        } else if from_escape {
+            // Esc must never exit, even if Explorer is restarting.
+            ShowWindow(w, SW_MINIMIZE);
+        } else {
+            self.command(desktop::EXIT, 0);
+        }
+    }
+
     unsafe fn event(&mut self, m: u32, wp: usize, lp: isize) -> Option<isize> {
         let w = self.host;
         if self.modal_open {
@@ -3730,6 +3752,13 @@ impl App {
             client::ACCOUNT_READY => self.apply_accounts(),
             client::PANE_CLICK => self.handle_pane_click(wp as HWND, lp),
             client::PANE_INPUT => self.handle_pane_input(wp as HWND),
+            // Capture transitions only re-evaluate Esc ownership. They must
+            // never take the activation path or restore a parked account.
+            CLIENT_EVENT
+                if matches!(
+                    wp as u32,
+                    EVENT_SYSTEM_CAPTURESTART | EVENT_SYSTEM_CAPTUREEND
+                ) => {}
             CLIENT_EVENT => self.client_event(wp as u32, lp as HWND),
             WM_ENTERSIZEMOVE => {
                 self.resizing = true;
@@ -3790,18 +3819,10 @@ impl App {
                 self.taskbar_badge.reapply(w, self.total_unread());
             }
             WM_SETTINGCHANGE | WM_THEMECHANGED => self.theme(),
-            WM_CLOSE => {
-                self.save_window_rect();
-                self.pulse.sync_attention(w, false);
-                if self.tray && desktop::tray(w, NIM_MODIFY, self.unread(), self.pulse.icon()) {
-                    self.clear_toast();
-                    if GetFocus() != w {
-                        SetFocus(w);
-                    }
-                    self.deactivate_all();
-                    ShowWindow(w, SW_HIDE);
-                } else {
-                    self.command(desktop::EXIT, 0);
+            WM_CLOSE => self.close_host(false),
+            WM_HOTKEY => {
+                if wechat_escape::take(self, wp, lp) {
+                    self.close_host(true);
                 }
             }
             desktop::TRAY => match lp as u32 {
@@ -4512,6 +4533,10 @@ unsafe fn handle_nchittest(w: HWND, m: u32, wp: usize, lp: isize) -> isize {
 }
 
 unsafe extern "system" fn winproc(w: HWND, m: u32, wp: usize, lp: isize) -> isize {
+    let leaving = wechat_escape::leaving(m, wp);
+    if leaving {
+        wechat_escape::release(w);
+    }
     match m {
         WM_DRAWITEM if wp == ui::WIN_CLOSE && lp != 0 => {
             return wechat_close::draw(w, lp);
@@ -4682,7 +4707,12 @@ unsafe extern "system" fn winproc(w: HWND, m: u32, wp: usize, lp: isize) -> isiz
     }
     let result = APP.with(|cell| {
         if let Ok(mut state) = cell.try_borrow_mut() {
-            state.as_mut()?.event(m, wp, lp)
+            let app = state.as_mut()?;
+            let result = app.event(m, wp, lp);
+            if !leaving && wechat_escape::refresh(m, wp) {
+                wechat_escape::sync(app);
+            }
+            result
         } else {
             match m {
                 WM_SIZE => {

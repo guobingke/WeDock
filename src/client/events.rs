@@ -2,7 +2,9 @@
 //! events. The host UI thread owns and drops these hooks.
 use super::*;
 
-const EVENTS: [u32; 9] = [
+const EVENTS: [u32; 11] = [
+    EVENT_SYSTEM_CAPTURESTART,
+    EVENT_SYSTEM_CAPTUREEND,
     EVENT_OBJECT_FOCUS,
     EVENT_SYSTEM_FOREGROUND,
     EVENT_SYSTEM_MINIMIZEEND,
