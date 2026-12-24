@@ -35,6 +35,76 @@ fn with_pair(tag: &str, test: impl FnOnce(HWND, HWND, HWND)) {
     });
 }
 
+#[test]
+fn escape_hides_host_without_hiding_the_qt_client() {
+    with_pair("escape-host", |host, a, b| unsafe {
+        const ESC_ID: usize = 0x5744;
+        let key = (VK_ESCAPE as isize) << 16;
+        // Compete for the key on this private desktop only. A synthetic
+        // WM_HOTKEY on its own does not prove Windows registration or release.
+        let available = || {
+            if RegisterHotKey(null_mut(), 0x4210, MOD_NOREPEAT, VK_ESCAPE as u32) == 0 {
+                return false;
+            }
+            assert_ne!(UnregisterHotKey(null_mut(), 0x4210), 0);
+            true
+        };
+        send(host, WM_COMMAND, 207, 0);
+        let focused = || {
+            let mut g = GUITHREADINFO {
+                cbSize: size_of::<GUITHREADINFO>() as _,
+                ..Default::default()
+            };
+            assert_ne!(
+                GetGUIThreadInfo(GetWindowThreadProcessId(host, null_mut()), &mut g),
+                0
+            );
+            g.hwndFocus
+        };
+        let edit = GetDlgItem(a, 42);
+        assert!(!edit.is_null());
+        wait_for("initial restore focuses the mock editor", || {
+            in_host(host, a) && focused() == edit
+        });
+        assert_ne!(SetPropW(host, w!("WeDock.Test.Escape"), 1 as HANDLE), 0);
+        assert!(available());
+        send(host, WM_HOTKEY, ESC_ID, key);
+        assert!(
+            IsIconic(host) == 0 && IsWindowVisible(host) != 0 && focused() == edit,
+            "Esc in a native edit belongs to the editor"
+        );
+        send(a, WM_APP + 319, 0, 0);
+        wait_for("main Qt window takes Esc", || {
+            focused() == a && !available()
+        });
+        send(a, WM_APP + 320, 1, 0);
+        wait_for("mouse capture releases Esc", available);
+        send(a, WM_APP + 320, 0, 0);
+        wait_for("capture end restores Esc", || !available());
+        let hidden = || IsIconic(host) != 0 || IsWindowVisible(host) == 0;
+        assert_ne!(SetPropW(a, w!("WeDock.Test.GuardHide"), 1 as HANDLE), 0);
+        send(host, WM_HOTKEY, ESC_ID, key | MOD_CONTROL as isize);
+        assert!(!hidden());
+        send(host, WM_HOTKEY, ESC_ID, key);
+        wait_for("Esc hides or minimizes the host, never exits", hidden);
+        assert!(available(), "Esc leaked out of the foreground");
+        assert_ne!(IsWindow(host), 0);
+        assert_ne!(GetWindowLongW(a, GWL_STYLE) as u32 & WS_VISIBLE, 0);
+        send(host, WM_COMMAND, 207, 0);
+        wait_for("same account restored", || !hidden() && in_host(host, a));
+        assert_eq!(active_idx(host), 0);
+        assert!(!in_host(host, b));
+        assert_eq!(GetPropW(a, w!("WeDock.Test.GuardHide")) as usize, 1);
+        wait_for("restored window takes Esc again", || !available());
+        let editor = open_editor(host, false);
+        assert!(available(), "editor needs Esc");
+        send(host, WM_HOTKEY, ESC_ID, key);
+        assert!(!hidden());
+        send(editor, WM_KEYDOWN, VK_ESCAPE as usize, 0);
+        wait_for("editor dismissed", || IsWindow(editor) == 0);
+    });
+}
+
 unsafe fn open_editor(host: HWND, key: bool) -> HWND {
     if key {
         PostMessageW(host, WM_KEYDOWN, VK_F2 as usize, 0);

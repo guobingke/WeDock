@@ -214,6 +214,9 @@ unsafe extern "system" fn mock_tab_proc(w: HWND, m: u32, wp: usize, lp: isize) -
 }
 
 unsafe extern "system" fn mock_proc(w: HWND, m: u32, wp: usize, lp: isize) -> isize {
+    if m == WM_SHOWWINDOW && wp == 0 && lp == 0 && !GetPropW(w, w!("WeDock.Test.GuardHide")).is_null() {
+        SetPropW(w, w!("WeDock.Test.GuardHide"), 2 as HANDLE);
+    }
     if matches!(
         m,
         WM_LBUTTONDOWN | WM_LBUTTONUP | WM_LBUTTONDBLCLK | BM_CLICK
@@ -395,8 +398,19 @@ unsafe extern "system" fn mock_proc(w: HWND, m: u32, wp: usize, lp: isize) -> is
             );
             0
         }
+        x if x == WM_APP + 319 => {
+            SetPropW(w, w!("WeDock.Test.FocusMain"), 1 as HANDLE);
+            SetFocus(w);
+            0
+        }
+        x if x == WM_APP + 320 => {
+            if wp != 0 { SetCapture(w); } else { ReleaseCapture(); }
+            0
+        }
         WM_SETFOCUS => {
-            SetFocus(GetDlgItem(w, 42));
+            if GetPropW(w, w!("WeDock.Test.FocusMain")).is_null() {
+                SetFocus(GetDlgItem(w, 42));
+            }
             0
         }
         WM_PAINT => {
