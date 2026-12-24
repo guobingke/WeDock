@@ -18,6 +18,92 @@ fn cpu_percent(ticks: u64, duration: Duration) -> f64 {
 }
 
 #[test]
+#[ignore = "synchronous hover/paint cost and renderer switching on a private desktop"]
+fn rail_interaction() {
+    test_desktop("rail-perf", |exe, mock, label| unsafe {
+        let a = spawn(mock, "--exact mock_window", label);
+        let b = spawn(mock, "--exact mock_window", label);
+        let mocks = [
+            find(&a, w!("Qt51514QWindowIcon")),
+            find(&b, w!("Qt51514QWindowIcon")),
+        ];
+        let app = spawn(exe, "", label);
+        let host = ready(&app, exe, mocks);
+        let windows = [0, 1].map(|i| send(host, QUERY_STATE, 7, i) as HWND);
+        for w in windows {
+            send(w, MOCK_SESSIONS, 4, 0);
+            assert_eq!(send(w, MOCK_SUB_RENDER, 3, 0), 0);
+        }
+        wait_for("private renderer", || {
+            windows.iter().any(|&w| GetAncestor(w, GA_ROOT) != host)
+        });
+        let pts = [hit_pt(host, 1, 0), hit_pt(host, 1, 1)];
+        assert!(pts.iter().all(|&p| p >= 0));
+        for round in 0..3 {
+            let mut frames = Vec::new();
+            let ticks = cpu_ticks(&app);
+            for i in 0..160 {
+                let start = Instant::now();
+                send(host, WM_MOUSEMOVE, 0, pts[i % 2]);
+                send(host, WM_PAINT, 0, 0);
+                frames.push(start.elapsed());
+            }
+            let cost = cpu_ticks(&app) - ticks;
+            frames.sort_unstable();
+            println!(
+                "rail round={round} p50_us={} p95_us={} cpu_ms={:.1}",
+                percentile(&frames, 50).as_micros(),
+                percentile(&frames, 95).as_micros(),
+                cost as f64 / 10000.
+            );
+        }
+        let mut current = active_idx(host) as usize;
+        let mut samples = Vec::new();
+        for _ in 0..100 {
+            current ^= 1;
+            samples.push(switch(host, windows, current));
+        }
+        samples.sort_unstable();
+        println!(
+            "renderer_switch p50_us={} p95_us={}",
+            percentile(&samples, 50).as_micros(),
+            percentile(&samples, 95).as_micros()
+        );
+        let mut restores = Vec::new();
+        for _ in 0..20 {
+            ShowWindowAsync(host, SW_HIDE);
+            wait_for("both renderers parked", || {
+                IsWindowVisible(host) == 0
+                    && windows.iter().all(|&wx| GetAncestor(wx, GA_ROOT) != host)
+            });
+            let start = Instant::now();
+            send(host, WM_COMMAND, 207, 0);
+            send(host, WM_PAINT, 0, 0);
+            while IsWindowVisible(host) == 0
+                || !in_host(host, windows[current])
+                || in_host(host, windows[current ^ 1])
+            {
+                assert!(
+                    start.elapsed() < Duration::from_secs(4),
+                    "restore account {current}"
+                );
+                thread::yield_now();
+            }
+            send(windows[current], WM_NULL, 0, 0);
+            restores.push(start.elapsed());
+        }
+        restores.sort();
+        println!(
+            "restore p50_us={} p95_us={}",
+            percentile(&restores, 50).as_micros(),
+            percentile(&restores, 95).as_micros()
+        );
+        send(host, WM_COMMAND, 202, 0);
+        assert_eq!(WaitForSingleObject(app.0.hProcess, 4000), WAIT_OBJECT_0);
+    });
+}
+
+#[test]
 fn benchmark_statistics() {
     let samples = (1..=1000).map(Duration::from_micros).collect::<Vec<_>>();
     assert_eq!(percentile(&samples, 50), Duration::from_micros(500));

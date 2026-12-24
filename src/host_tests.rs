@@ -3,6 +3,52 @@ use updater::{CheckOutcome, ReleaseInfo, UpdateError, UpdateView, WorkerEvent};
 use windows_sys::Win32::System::StationsAndDesktops::*;
 
 #[test]
+fn smooth_hover_and_press_start_at_the_last_painted_scale() {
+    let mut view = ui::HostView {
+        hover: ui::Hit::Account(0),
+        ..Default::default()
+    };
+    assert_eq!(view.tile_scale(7), 1.0);
+    view.pressed = ui::Hit::Account(0);
+    assert_eq!(view.tile_scale(7), 1.0);
+    view.tile_scales.insert(7, 1.025);
+    assert_eq!(view.tile_scale(7), 1.025);
+    assert_eq!(view.tile_scale(8), 1.0);
+    view.reduced_motion = true;
+    assert_eq!(view.tile_scale(7), 1.0);
+}
+
+#[test]
+fn smooth_avatar_converges_without_overshoot_even_on_coarse_timers() {
+    for (mut scale, goal) in [(1.0, 1.05), (1.05, 0.97), (0.97, 1.05), (1.05, 1.0)] {
+        for _ in 0..5 {
+            let next = advance_tile(scale, goal, 0.031);
+            assert!((scale.min(goal)..=scale.max(goal)).contains(&next));
+            scale = next;
+        }
+        assert_eq!(scale, goal);
+    }
+}
+
+#[test]
+fn smooth_rail_paint_preserves_full_updates_and_vacant_panes() {
+    let client = RECT {
+        right: 1920,
+        bottom: 1080,
+        ..Default::default()
+    };
+    for collapsed in [false, true] {
+        for state in [None, Some((false, 1)), Some((true, 0))] {
+            let l = ui::compute_layout((1920, 1080), 144, collapsed, 2, false, state, 0.0);
+            let rail = l.paint_bounds(client, l.side_px);
+            assert_eq!(rail.right, if l.show_vacant { 1920 } else { l.side_px });
+            assert_eq!(rail.bottom, 1080);
+            assert_eq!(l.paint_bounds(client, 1920).right, 1920);
+        }
+    }
+}
+
+#[test]
 fn passive_tray_events_never_request_foreground() {
     for msg in [WM_MOUSEMOVE, WM_LBUTTONDOWN, WM_RBUTTONDOWN] {
         assert!(!tray_requests_foreground(msg));
@@ -144,6 +190,49 @@ fn private_host_tracks_update_events_and_rail_focus() {
     .unwrap();
 }
 
+unsafe fn check_rail_motion(app: &mut App) -> isize {
+    let layout = app.current_layout();
+    let [x, y, w, h] = layout.account_rows[0];
+    let px = |dip: f32| (dip * layout.dpi as f32 / 96.0).round() as isize;
+    let pt = px(x + w / 2.0) | (px(y + h / 2.0) << 16);
+    app.sync_render();
+    for _ in 0..1000 {
+        assert_eq!(app.hit_at_lparam(pt), ui::Hit::Account(0));
+    }
+    let settle = |app: &mut App| {
+        for _ in 0..6 {
+            if !app.anim_running {
+                break;
+            }
+            app.anim_last = Instant::now() - Duration::from_millis(32);
+            app.tick_anim();
+        }
+        assert!(!app.anim_running);
+    };
+    let scale = || {
+        RENDER.with(|r| {
+            let state = r.borrow();
+            let view = &state.as_ref().unwrap().view;
+            view.tile_scale(view.visible_items[0].id)
+        })
+    };
+    app.event(WM_MOUSEMOVE, 0, pt);
+    assert_eq!(scale(), 1.0);
+    for cancel in [WM_CAPTURECHANGED, WM_KEYDOWN, WM_LBUTTONUP] {
+        app.event(WM_LBUTTONDOWN, 1, pt);
+        settle(app);
+        assert_eq!(scale(), if ui::reduced_motion() { 1.0 } else { 0.97 });
+        // Release outside the row to avoid activating the mock client.
+        app.event(cancel, VK_ESCAPE as usize, -1);
+        settle(app);
+        assert_eq!(scale(), if ui::reduced_motion() { 1.0 } else { 1.05 });
+    }
+    app.event(WM_MOUSELEAVE, 0, 0);
+    settle(app);
+    assert_eq!(scale(), 1.0);
+    pt
+}
+
 unsafe fn focus_and_filter(app: &mut App) {
     use ui::Hit;
     assert!(app.tab_stops().contains(&Hit::HeroSecondary));
@@ -158,7 +247,9 @@ unsafe fn focus_and_filter(app: &mut App) {
     app.focused_id = app.active_id;
     assert!(app.tab_stops().contains(&Hit::Account(1)));
     assert!(app.tab_stops().contains(&Hit::HeroLink));
+    let first_row = check_rail_motion(app);
     app.activate_hit(Hit::Filter);
+    assert_ne!(app.hit_at_lparam(first_row), Hit::Account(0));
     assert!(app.only_unread && app.tab_stops().contains(&Hit::NoUnreadReset));
     assert!(
         !app.handle_keydown(VK_F2),
@@ -167,6 +258,7 @@ unsafe fn focus_and_filter(app: &mut App) {
     assert!(app.pending_modal.is_none());
     assert!(app.best_unread().is_none());
     app.activate_hit(Hit::NoUnreadReset);
+    assert_eq!(app.hit_at_lparam(first_row), Hit::Account(0));
     assert_eq!(app.visible_indices(), [0, 1]);
     app.focus = Hit::Fold;
     assert!(app.handle_keydown(VK_TAB));

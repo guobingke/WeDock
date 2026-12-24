@@ -918,6 +918,19 @@ pub fn compute_layout(
 }
 
 impl Layout {
+    pub fn paint_bounds(&self, client: RECT, dirty_right: i32) -> RECT {
+        // BindDC otherwise allocates and clears a full-window surface for every
+        // sidebar frame. Keep the origin fixed so DIP coordinates stay valid.
+        if !self.show_vacant && self.side_px > 0 && dirty_right <= self.side_px {
+            RECT {
+                right: client.right.min(self.side_px),
+                ..client
+            }
+        } else {
+            client
+        }
+    }
+
     pub fn hit_test_dip(&self, x: f32, y: f32) -> Hit {
         if self.show_vacant {
             if contains(self.win_close, x, y) {
@@ -1165,6 +1178,17 @@ pub struct HostView {
     pub text_alpha: f32,
     pub reduced_motion: bool,
     pub update_available: bool,
+}
+
+impl HostView {
+    pub fn tile_scale(&self, id: u64) -> f32 {
+        // Hover/press set the animation target, never the first painted frame.
+        if self.reduced_motion {
+            1.0
+        } else {
+            self.tile_scales.get(&id).copied().unwrap_or(1.0)
+        }
+    }
 }
 
 // 字体索引常量
@@ -1860,8 +1884,15 @@ impl Canvas {
         self.dc.PopAxisAlignedClip();
     }
 
-    pub unsafe fn paint_host(&mut self, host: HWND, dc: HDC, v: &HostView, l: &Layout) {
-        let r = rect(host);
+    pub unsafe fn paint_host(
+        &mut self,
+        host: HWND,
+        dc: HDC,
+        v: &HostView,
+        l: &Layout,
+        dirty_right: i32,
+    ) {
+        let r = l.paint_bounds(rect(host), dirty_right);
         let dpi = l.dpi as u32;
         if !self.begin(dc, r, dpi) {
             return;
@@ -2092,7 +2123,6 @@ impl Canvas {
             }
             let is_active = v.active_id == Some(item.id);
             let is_hover = v.hover == Hit::Account(idx);
-            let is_pressed = v.pressed == Hit::Account(idx);
             let is_dragging = v.drag.is_some_and(|(id, _)| id == item.id);
             let drop_target = v
                 .drag
@@ -2108,18 +2138,7 @@ impl Canvas {
             }
 
             let tile_base = 40.0f32;
-            let scale_k = if v.reduced_motion {
-                1.0
-            } else if let Some(&anim_s) = v.tile_scales.get(&item.id) {
-                anim_s
-            } else if is_pressed {
-                0.97
-            } else if is_hover {
-                1.09
-            } else {
-                1.0
-            };
-            let tile_s = tile_base * scale_k;
+            let tile_s = tile_base * v.tile_scale(item.id);
             let tile_cx = if v.collapsed {
                 row[0] + row[2] / 2.0
             } else {

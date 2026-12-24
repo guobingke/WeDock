@@ -286,6 +286,16 @@ unsafe fn alert(w: HWND, s: &str) {
     MessageBoxW(w, wide(s).as_ptr(), w!("WeDock"), MB_ICONWARNING);
 }
 
+fn advance_tile(cur: f32, target: f32, dt: f32) -> f32 {
+    // Integrate elapsed time, not timer ticks: Windows may coalesce WM_TIMER.
+    let next = target + (cur - target) * (-dt / 0.035).exp();
+    if (next - target).abs() <= 0.002 {
+        target
+    } else {
+        next
+    }
+}
+
 impl App {
     unsafe fn new(
         host: HWND,
@@ -883,7 +893,7 @@ impl App {
         if !self.anim_running {
             self.anim_last = Instant::now();
             self.anim_running = true;
-            SetTimer(self.host, ANIM_TIMER, 16, None);
+            SetTimer(self.host, ANIM_TIMER, 15, None);
         }
     }
 
@@ -902,27 +912,29 @@ impl App {
             self.redraw_host();
             return;
         }
-        let vis = self.visible_indices();
         let mut active = false;
         let mut next_scales = HashMap::new();
-        for (vis_i, &idx) in vis.iter().enumerate() {
-            let id = self.clients[idx].id;
+        let visible = self
+            .clients
+            .iter()
+            .filter(|c| !self.only_unread || c.unread());
+        for (vis_i, client) in visible.enumerate() {
+            let id = client.id;
             let target = if self.pressed == ui::Hit::Account(vis_i) {
                 0.97f32
             } else if self.hover == ui::Hit::Account(vis_i) {
-                1.09f32
+                1.05f32
             } else {
                 1.0f32
             };
             let cur = self.tile_scales.get(&id).copied().unwrap_or(1.0);
-            let dur = if target < cur { 0.12 } else { 0.18 };
-            let step = (dt / dur).min(1.0);
-            let next = cur + (target - cur) * (1.0 - (1.0 - step).powi(2));
-            if (next - target).abs() > 0.002 {
+            if cur == target && target == 1.0 {
+                continue;
+            }
+            let next = advance_tile(cur, target, dt);
+            active |= next != target;
+            if next != 1.0 {
                 next_scales.insert(id, next);
-                active = true;
-            } else if (target - 1.0).abs() > 0.002 {
-                next_scales.insert(id, target);
             }
         }
         self.tile_scales = next_scales;
@@ -938,18 +950,36 @@ impl App {
             KillTimer(self.host, ANIM_TIMER);
             self.anim_running = false;
         }
-        let area = ui::embed_area(self.host, self.settings.collapsed);
-        self.sync_render();
-        InvalidateRect(
-            self.host,
-            &RECT {
-                left: 0,
-                top: 0,
-                right: area.left,
-                bottom: area.bottom,
-            },
-            0,
-        );
+        self.redraw_feedback();
+    }
+
+    // Hover and animation frames do not change account data or geometry.
+    unsafe fn redraw_feedback(&self) {
+        let bounds = RENDER.with(|cell| {
+            let mut state = cell.borrow_mut();
+            let r = state.as_mut()?;
+            r.view.hover = self.hover;
+            r.view.pressed = self.pressed;
+            r.view.drag = self.drag_active;
+            r.view.keyboard_focus = self.keyboard_focus;
+            r.view.tile_scales.clone_from(&self.tile_scales);
+            r.view.text_alpha = self.text_alpha;
+            Some((r.layout.side_px, r.layout.show_vacant))
+        });
+        let mut dirty = ui::rect(self.host);
+        if let Some((width, false)) = bounds {
+            dirty.right = width;
+        }
+        InvalidateRect(self.host, &dirty, 0);
+    }
+
+    unsafe fn release_press(&mut self) -> ui::Hit {
+        let pressed = std::mem::replace(&mut self.pressed, ui::Hit::None);
+        if matches!(pressed, ui::Hit::Account(_)) {
+            // A long press can outlive the timer which shrank the avatar.
+            self.start_anim();
+        }
+        pressed
     }
 
     unsafe fn update_hover_card(&mut self) {
@@ -3107,7 +3137,7 @@ impl App {
             VK_ESCAPE if self.drag_start.is_some() => {
                 self.drag_start = None;
                 self.drag_active = None;
-                self.pressed = ui::Hit::None;
+                self.release_press();
                 if GetCapture() == self.host {
                     ReleaseCapture();
                 }
@@ -3128,10 +3158,18 @@ impl App {
     }
 
     unsafe fn hit_at_lparam(&self, lp: isize) -> ui::Hit {
-        let l = self.current_layout();
-        let x = (lp & 0xffff) as i16 as f32 * 96.0 / l.dpi as f32;
-        let y = ((lp >> 16) & 0xffff) as i16 as f32 * 96.0 / l.dpi as f32;
-        l.hit_test_dip(x, y)
+        let hit = |l: &ui::Layout| {
+            let x = (lp & 0xffff) as i16 as f32 * 96.0 / l.dpi as f32;
+            let y = ((lp >> 16) & 0xffff) as i16 as f32 * 96.0 / l.dpi as f32;
+            l.hit_test_dip(x, y)
+        };
+        RENDER
+            .with(|cell| {
+                let state = cell.try_borrow().ok()?;
+                let l = &state.as_ref()?.layout;
+                (l.dpi > 0).then(|| hit(l))
+            })
+            .unwrap_or_else(|| hit(&self.current_layout()))
     }
 
     unsafe fn event(&mut self, m: u32, wp: usize, lp: isize) -> Option<isize> {
@@ -3290,7 +3328,7 @@ impl App {
                             };
                             if self.drag_active != next {
                                 self.drag_active = next;
-                                self.redraw_host();
+                                self.redraw_feedback();
                             }
                         }
                         return Some(0);
@@ -3301,7 +3339,7 @@ impl App {
                     if matches!(hit, ui::Hit::Account(_)) || !self.tile_scales.is_empty() {
                         self.start_anim();
                     }
-                    self.redraw_host();
+                    self.redraw_feedback();
                     self.update_hover_card();
                 }
             }
@@ -3312,7 +3350,7 @@ impl App {
                     if !self.tile_scales.is_empty() {
                         self.start_anim();
                     }
-                    self.redraw_host();
+                    self.redraw_feedback();
                 }
             }
             WM_NCMOUSEMOVE => {
@@ -3410,7 +3448,7 @@ impl App {
                 } else if hit != ui::Hit::None && hit != ui::Hit::Caption {
                     SetCapture(w);
                 }
-                self.redraw_host();
+                self.redraw_feedback();
             }
             WM_LBUTTONUP => {
                 if self.client_drag.is_some() {
@@ -3418,7 +3456,7 @@ impl App {
                     return Some(0);
                 }
                 let hit = self.hit_at_lparam(lp);
-                let pressed = std::mem::replace(&mut self.pressed, ui::Hit::None);
+                let pressed = self.release_press();
                 let drag_start = self.drag_start.take();
                 let drag_active = self.drag_active.take();
                 if GetCapture() == w {
@@ -3506,7 +3544,7 @@ impl App {
                 }
             }
             WM_CAPTURECHANGED => {
-                self.pressed = ui::Hit::None;
+                self.release_press();
                 self.drag_start = None;
                 self.drag_active = None;
                 self.redraw_host();
@@ -4590,12 +4628,16 @@ unsafe extern "system" fn winproc(w: HWND, m: u32, wp: usize, lp: isize) -> isiz
         WM_PAINT => {
             let mut ps = PAINTSTRUCT::default();
             let dc = BeginPaint(w, &mut ps);
+            // An internal paint or a coalesced request can have no dirty pixels.
+            if ps.rcPaint.right <= ps.rcPaint.left || ps.rcPaint.bottom <= ps.rcPaint.top {
+                EndPaint(w, &ps);
+                return 0;
+            }
             RENDER.with(|cell| {
                 if let Ok(mut state) = cell.try_borrow_mut() {
                     if let Some(r) = state.as_mut() {
-                        let view = r.view.clone();
-                        let layout = r.layout.clone();
-                        r.canvas.paint_host(w, dc, &view, &layout);
+                        r.canvas
+                            .paint_host(w, dc, &r.view, &r.layout, ps.rcPaint.right);
                     }
                 }
             });
@@ -4606,9 +4648,8 @@ unsafe extern "system" fn winproc(w: HWND, m: u32, wp: usize, lp: isize) -> isiz
             RENDER.with(|cell| {
                 if let Ok(mut state) = cell.try_borrow_mut() {
                     if let Some(r) = state.as_mut() {
-                        let view = r.view.clone();
-                        let layout = r.layout.clone();
-                        r.canvas.paint_host(w, wp as _, &view, &layout);
+                        r.canvas
+                            .paint_host(w, wp as _, &r.view, &r.layout, i32::MAX);
                     }
                 }
             });
