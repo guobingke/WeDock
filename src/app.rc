@@ -4,8 +4,8 @@
 101 ICON "src/app.ico"
 
 1 VERSIONINFO
-FILEVERSION 1,0,7,0
-PRODUCTVERSION 1,0,7,0
+FILEVERSION 1,0,8,0
+PRODUCTVERSION 1,0,8,0
 FILEFLAGSMASK 0x3fL
 FILEFLAGS 0x0L
 FILEOS VOS_NT_WINDOWS32
@@ -18,11 +18,11 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "WeDock"
             VALUE "FileDescription", "WeDock"
-            VALUE "FileVersion", "1.0.7.0"
+            VALUE "FileVersion", "1.0.8.0"
             VALUE "InternalName", "WeDock"
             VALUE "OriginalFilename", "WeDock.exe"
             VALUE "ProductName", "WeDock"
-            VALUE "ProductVersion", "1.0.7"
+            VALUE "ProductVersion", "1.0.8"
         END
     END
     BLOCK "VarFileInfo"
