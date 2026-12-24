@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <strong>v1.0.7 开发版</strong> · Windows 11 x64 · MIT License
+  <strong>v1.0.7 正式版</strong> · Windows 11 x64 · MIT License
 </p>
 
 ---
@@ -22,7 +22,7 @@ WeDock 将同一桌面中已登录的微信主窗口收拢到带侧栏的原生�
 - **从旧版升级**：从托盘退出 WeDock，备份同目录的 `WeDock.json`，然后用[新版 WeDock.exe](https://github.com/guobingke/WeDock/releases/latest/download/WeDock.exe) 替换旧程序。无需退出微信。
 - [版本说明与 SHA-256 校验文件](https://github.com/guobingke/WeDock/releases/latest)
 
-以上链接始终指向已发布的正式版，不一定包含本页开发版功能。自动更新要求有效的 SHA-256 摘要；缺少摘要时请从发布页手动下载并核验。
+以上链接始终指向最新正式版。自动更新要求有效的 SHA-256 摘要；缺少摘要时请从发布页手动下载并核验。
 
 ## 界面预览
 
