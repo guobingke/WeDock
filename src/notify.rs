@@ -13,10 +13,11 @@ use windows_sys::Win32::UI::Shell::{Shell_NotifyIconGetRect, NOTIFYICONIDENTIFIE
 
 pub const PULSE: usize = 3;
 pub const TRAY_INPUT: usize = 5;
+#[cfg(feature = "desktop-tests")]
 pub const PULSE_STATE: u32 = WM_APP + 7;
-pub const TRAY_FLASH_READY: u32 = WM_APP + 17;
+pub const TRAY_TARGETS_READY: u32 = WM_APP + 17;
 const INTERVAL: u32 = 450;
-const FLASH_POLL_INTERVAL: Duration = Duration::from_millis(220);
+const TRAY_RECT_INTERVAL: Duration = Duration::from_millis(800);
 
 // 任务栏使用系统原生闪烁节奏，与托盘的提醒帧及数字角标相互独立。
 #[derive(Default)]
@@ -53,7 +54,7 @@ impl TaskbarAttention {
 
 pub struct Pulse {
     base: HICON,
-    alert: HICON,
+    blank: HICON,
     running: bool,
     lit: bool,
     attention: TaskbarAttention,
@@ -63,16 +64,16 @@ impl Pulse {
         let base = LoadIconW(GetModuleHandleW(null()), 101 as _);
         Self {
             base,
-            // 红底白色叹号与应用图标交替；只在初始化时创建一次。
-            alert: create_badge_icon("!", 32),
+            // 仅替换图标，不删除托盘项，熄灭帧仍可点击。
+            blank: create_icon_frame(None, 32),
             running: false,
             lit: false,
             attention: TaskbarAttention::default(),
         }
     }
     pub fn icon(&self) -> HICON {
-        if self.lit && !self.alert.is_null() {
-            self.alert
+        if self.lit && !self.blank.is_null() {
+            self.blank
         } else {
             self.base
         }
@@ -120,15 +121,15 @@ impl Pulse {
 }
 impl Drop for Pulse {
     fn drop(&mut self) {
-        if !self.alert.is_null() {
+        if !self.blank.is_null() {
             unsafe {
-                DestroyIcon(self.alert);
+                DestroyIcon(self.blank);
             }
         }
     }
 }
 
-// 任务栏数字角标与托盘提醒帧共用红底白色矢量图形。
+// 只有任务栏数字角标使用红底白字。
 pub fn badge_label(count: u32) -> Option<String> {
     if count == 0 {
         None
@@ -152,10 +153,6 @@ fn arc_points(cx: f32, cy: f32, rx: f32, ry: f32, from: f32, to: f32) -> Vec<(f3
 
 fn glyph_strokes(ch: char) -> Vec<Vec<(f32, f32)>> {
     match ch {
-        '!' => vec![
-            vec![(0.3, 0.12), (0.3, 0.54)],
-            vec![(0.3, 0.85), (0.3, 0.85)],
-        ],
         '0' => vec![arc_points(0.3, 0.5, 0.22, 0.4, 0.0, 360.0)],
         '1' => vec![vec![(0.14, 0.22), (0.34, 0.1), (0.34, 0.9)]],
         '2' => {
@@ -211,11 +208,7 @@ fn dist_to_segment(px: f32, py: f32, a: (f32, f32), b: (f32, f32)) -> f32 {
 pub fn render_badge_pixels(label: &str, size: i32) -> Vec<u32> {
     let s = size.max(16) as f32;
     let chars: Vec<char> = label.chars().collect();
-    let glyph_h = s * match chars.as_slice() {
-        ['!'] => 0.76,
-        [_] => 0.56,
-        _ => 0.46,
-    };
+    let glyph_h = s * if chars.len() == 1 { 0.56 } else { 0.46 };
     let glyph_w = glyph_h * 0.6;
     let gap = glyph_h * 0.04;
     let total_w = chars.len() as f32 * glyph_w + chars.len().saturating_sub(1) as f32 * gap;
@@ -266,7 +259,7 @@ pub fn render_badge_pixels(label: &str, size: i32) -> Vec<u32> {
     pixels
 }
 
-unsafe fn create_badge_icon(label: &str, size: i32) -> HICON {
+unsafe fn create_icon_frame(label: Option<&str>, size: i32) -> HICON {
     let dim = size.max(16);
     let dc = CreateCompatibleDC(null_mut());
     if dc.is_null() {
@@ -286,13 +279,20 @@ unsafe fn create_badge_icon(label: &str, size: i32) -> HICON {
     let mut ptr = null_mut();
     let color = CreateDIBSection(dc, &dib, DIB_RGB_COLORS, &mut ptr, null_mut(), 0);
     let mask_stride = (dim as usize).div_ceil(16) * 2;
-    let mask_bits = vec![0u8; mask_stride * dim as usize];
+    let mask_fill = if label.is_some() { 0u8 } else { 0xff };
+    let mask_bits = vec![mask_fill; mask_stride * dim as usize];
     let mask = CreateBitmap(dim, dim, 1, 1, mask_bits.as_ptr().cast());
     let mut result = null_mut();
     if !color.is_null() && !mask.is_null() && !ptr.is_null() {
-        let src = render_badge_pixels(label, dim);
-        std::slice::from_raw_parts_mut(ptr.cast::<u32>(), (dim * dim) as usize)
-            .copy_from_slice(&src);
+        let pixels = std::slice::from_raw_parts_mut(ptr.cast::<u32>(), (dim * dim) as usize);
+        if let Some(label) = label {
+            pixels.copy_from_slice(&render_badge_pixels(label, dim));
+        } else {
+            // 全透明 AND 掩码兼容不识别 alpha 的托盘；首像素保留最低 alpha，
+            // 让现代 Shell 仍按 32 位透明图标处理，而不是转换为不透明黑底。
+            pixels.fill(0);
+            pixels[0] = 0x0100_0000;
+        }
         let info = ICONINFO {
             fIcon: 1,
             xHotspot: 0,
@@ -368,7 +368,7 @@ impl TaskbarBadge {
             let icon = *self
                 .cache
                 .entry(key.clone())
-                .or_insert_with(|| create_badge_icon(&label, size));
+                .or_insert_with(|| create_icon_frame(Some(&label), size));
             if icon.is_null() {
                 self.cache.remove(&key);
                 return;
@@ -705,14 +705,6 @@ unsafe fn icon_at(w: HWND, point: POINT) -> Option<RECT> {
     tray_rect_for_window(w).filter(|rect| PtInRect(rect, point) != 0)
 }
 
-unsafe fn is_taskbar_surface(point: POINT) -> bool {
-    let shell = GetAncestor(WindowFromPoint(point), GA_ROOT);
-    matches!(
-        class(shell).as_str(),
-        "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
-    )
-}
-
 // Windows 11 在折叠区关闭时，会把隐藏图标的位置统一报成通知区入口。
 fn overflow_slot(icon: RECT, tray: RECT, rtl: bool) -> bool {
     if rtl {
@@ -748,158 +740,21 @@ unsafe fn is_overflow_button(rect: RECT) -> bool {
         )
 }
 
-fn wechat_ink(pixels: &[u32]) -> usize {
-    pixels
-        .iter()
-        .filter(|p| {
-            let [b, g, r, _] = p.to_le_bytes();
-            g > 130 && g.saturating_sub(r) > 30 && g.saturating_sub(b) > 30
-        })
-        .count()
-}
-
-unsafe fn tray_pixels(rect: RECT) -> Option<usize> {
-    let (w, h) = (rect.right - rect.left, rect.bottom - rect.top);
-    if w <= 0 || h <= 0 || w > 96 || h > 96 {
-        return None;
-    }
-    let center = POINT {
-        x: (rect.left + rect.right) / 2,
-        y: (rect.top + rect.bottom) / 2,
-    };
-    if !is_taskbar_surface(center) || is_overflow_button(rect) {
-        return None;
-    }
-    let screen = GetDC(null_mut());
-    if screen.is_null() {
-        return None;
-    }
-    let mem = CreateCompatibleDC(screen);
-    if mem.is_null() {
-        ReleaseDC(null_mut(), screen);
-        return None;
-    }
-    let info = BITMAPINFO {
-        bmiHeader: BITMAPINFOHEADER {
-            biSize: size_of::<BITMAPINFOHEADER>() as _,
-            biWidth: w,
-            biHeight: -h,
-            biPlanes: 1,
-            biBitCount: 32,
-            ..Default::default()
-        },
-        ..Default::default()
-    };
-    let mut ptr = null_mut();
-    let bmp = CreateDIBSection(mem, &info, DIB_RGB_COLORS, &mut ptr, null_mut(), 0);
-    let mut result = None;
-    if !bmp.is_null() {
-        let old = SelectObject(mem, bmp);
-        if BitBlt(mem, 0, 0, w, h, screen, rect.left, rect.top, SRCCOPY) != 0 {
-            GdiFlush();
-            let pixels = std::slice::from_raw_parts(ptr.cast::<u32>(), (w * h) as usize);
-            result = Some(wechat_ink(pixels));
-        }
-        SelectObject(mem, old);
-        DeleteObject(bmp);
-    }
-    DeleteDC(mem);
-    ReleaseDC(null_mut(), screen);
-    result
-}
-
 #[derive(Default)]
-struct FlashState {
-    number: usize,
-    peak_ink: usize,
-    last_visible: Option<Instant>,
-    last_blank: Option<Instant>,
-    ack_until: Option<Instant>,
-    flashing: bool,
-}
-
-impl FlashState {
-    // 闪烁需要同时见过图标与空白；较早的证据先过期。
-    fn expires_at(&self) -> Option<Instant> {
-        Some(self.last_visible?.min(self.last_blank?) + Duration::from_millis(3200))
-    }
-
-    fn feed(&mut self, ink: usize, now: Instant) -> Option<bool> {
-        if ink >= 16 {
-            self.peak_ink = self.peak_ink.max(ink);
-        }
-        let is_visible = ink >= (self.peak_ink / 2).max(16);
-        let is_blank = (self.peak_ink >= 20
-            && ink * 4 <= self.peak_ink
-            && self.peak_ink.saturating_sub(ink) >= 20)
-            || (self.peak_ink < 20 && ink <= 2);
-        if is_visible {
-            self.last_visible = Some(now);
-        }
-        if self.ack_until.is_some_and(|until| now < until) {
-            return None;
-        }
-        if is_blank {
-            self.last_blank = Some(now);
-        }
-        let active = self.expires_at().is_some_and(|until| now <= until);
-        if self.flashing != active {
-            self.flashing = active;
-            Some(active)
-        } else {
-            None
-        }
-    }
-    fn acknowledge(&mut self, now: Instant) {
-        self.flashing = false;
-        self.last_blank = None;
-        self.ack_until = Some(now + Duration::from_millis(1200));
-    }
-}
-
-#[derive(Default)]
-struct TrayFlashShared {
+struct TrayTargetsShared {
     clients: Vec<TrayClient>,
-    states: Vec<FlashState>,
     rects: Vec<(usize, RECT)>,
-    updates: Vec<(usize, bool)>,
     empty_polls: u8,
     refresh_ids: bool,
     stop: bool,
 }
 
-impl TrayFlashShared {
-    fn expire_signals(&mut self, now: Instant) {
-        for state in &mut self.states {
-            if state.flashing && state.expires_at().is_none_or(|until| now > until) {
-                state.flashing = false;
-                self.updates.push((state.number, false));
-            }
-        }
-    }
-
-    fn next_poll(&self, now: Instant) -> Duration {
-        // 图标消失后保持空轮询退避，但不让退避延长尚在闪烁的旧信号。
-        self.states
-            .iter()
-            .filter(|s| s.flashing)
-            .filter_map(FlashState::expires_at)
-            .min()
-            .map_or(self.poll_interval(), |until| {
-                self.poll_interval().min(
-                    until
-                        .saturating_duration_since(now)
-                        .max(Duration::from_millis(1)),
-                )
-            })
-    }
-
+impl TrayTargetsShared {
     fn refresh(&mut self) {
         self.refresh_ids = true;
         self.empty_polls = 0;
     }
 
-    // 按有效矩形而非像素样本退避，光标悬停或图标闪灭时保持正常采样。
     fn update_rects(&mut self, rects: Vec<(usize, RECT)>) -> bool {
         let changed = self.rects.is_empty() != rects.is_empty();
         self.empty_polls = if rects.is_empty() {
@@ -912,44 +767,41 @@ impl TrayFlashShared {
     }
 
     fn poll_interval(&self) -> Duration {
-        // 第一次未命中仍按 220 ms 重试，后续倍增，最长 1760 ms。
-        FLASH_POLL_INTERVAL * (1 << self.empty_polls.saturating_sub(1).min(3))
+        TRAY_RECT_INTERVAL * (1 << self.empty_polls.saturating_sub(1).min(2))
     }
 
     fn sync_clients(&mut self, clients: Vec<TrayClient>) -> bool {
         if self.clients == clients {
             return false;
         }
-        // 编号可以复用。新窗口不得继承旧窗口的闪烁状态、点击区域或未处理的消息。
+        // 编号可以复用。新窗口不得继承旧窗口的点击区域。
         let unchanged = |number| {
             self.clients
                 .iter()
                 .any(|old| old.number == number && clients.contains(old))
         };
-        self.states.retain(|s| unchanged(s.number));
         self.rects.retain(|&(n, _)| unchanged(n));
-        self.updates.retain(|&(n, _)| unchanged(n));
         self.clients = clients;
         self.refresh();
         true
     }
 }
 
-pub struct TrayFlash {
+pub struct TrayTargets {
     owner: usize,
-    shared: Arc<(Mutex<TrayFlashShared>, Condvar)>,
+    shared: Arc<(Mutex<TrayTargetsShared>, Condvar)>,
 }
 
-impl Default for TrayFlash {
+impl Default for TrayTargets {
     fn default() -> Self {
         Self {
             owner: 0,
-            shared: Arc::new((Mutex::new(TrayFlashShared::default()), Condvar::new())),
+            shared: Arc::new((Mutex::new(TrayTargetsShared::default()), Condvar::new())),
         }
     }
 }
 
-impl Drop for TrayFlash {
+impl Drop for TrayTargets {
     fn drop(&mut self) {
         let (lock, cvar) = &*self.shared;
         if let Ok(mut st) = lock.lock() {
@@ -959,12 +811,12 @@ impl Drop for TrayFlash {
     }
 }
 
-impl TrayFlash {
+impl TrayTargets {
     pub fn start(host: HWND) -> Self {
         let owner = host as usize;
-        let shared = Arc::new((Mutex::new(TrayFlashShared::default()), Condvar::new()));
+        let shared = Arc::new((Mutex::new(TrayTargetsShared::default()), Condvar::new()));
         let bg = Arc::clone(&shared);
-        std::thread::spawn(move || unsafe {
+        desktop::spawn_worker(move || unsafe {
             let mut cached_ids = None;
             let (lock, cvar) = &*bg;
             loop {
@@ -991,24 +843,10 @@ impl TrayFlash {
                 let sampled = if !badge::PAUSED.load(Ordering::Relaxed) {
                     let mut rects = wechat_tray_rects_snap(&clients, &mut cached_ids);
                     retain_unique_rects(&mut rects);
-                    let mut cursor = POINT::default();
-                    let has_cursor = !rects.is_empty() && GetCursorPos(&mut cursor) != 0;
-                    let mut samples = Vec::with_capacity(rects.len());
-                    for &(number, rect) in &rects {
-                        // 鼠标停在图标上时系统提示或悬停底色可能遮挡，跳过本帧采样避免误判。
-                        if has_cursor && PtInRect(&rect, cursor) != 0 {
-                            continue;
-                        }
-                        if let Some(ink) = tray_pixels(rect) {
-                            samples.push((number, ink));
-                        }
-                    }
-
-                    Some((rects, samples))
+                    Some(rects)
                 } else {
                     None
                 };
-                let now = Instant::now();
                 let notify = {
                     let Ok(mut guard) = lock.lock() else {
                         break;
@@ -1020,33 +858,10 @@ impl TrayFlash {
                     if st.clients != clients || st.refresh_ids {
                         continue;
                     }
-                    let before = st.updates.len();
-                    let mut targets_changed = false;
-                    if let Some((rects, samples)) = sampled {
-                        for (number, ink) in samples {
-                            let entry = if let Some(pos) =
-                                st.states.iter().position(|s| s.number == number)
-                            {
-                                &mut st.states[pos]
-                            } else {
-                                st.states.push(FlashState {
-                                    number,
-                                    ..Default::default()
-                                });
-                                st.states.last_mut().unwrap()
-                            };
-                            if let Some(active) = entry.feed(ink, now) {
-                                st.updates.push((number, active));
-                            }
-                        }
-                        targets_changed = st.update_rects(rects);
-                    }
-                    // 先接收本轮有效的像素，避免边界上先熄灭再重亮。
-                    st.expire_signals(now);
-                    targets_changed || st.updates.len() > before
+                    sampled.is_some_and(|rects| st.update_rects(rects))
                 };
                 if notify {
-                    PostMessageW(owner as HWND, TRAY_FLASH_READY, 0, 0);
+                    PostMessageW(owner as HWND, TRAY_TARGETS_READY, 0, 0);
                 }
 
                 let Ok(st) = lock.lock() else {
@@ -1058,7 +873,7 @@ impl TrayFlash {
                 if st.refresh_ids {
                     continue;
                 }
-                let interval = st.next_poll(Instant::now());
+                let interval = st.poll_interval();
                 let _ = cvar.wait_timeout(st, interval);
             }
         });
@@ -1069,28 +884,16 @@ impl TrayFlash {
         self.shared.0.lock().is_ok_and(|st| !st.rects.is_empty())
     }
 
-    fn notify_last_target_removed(&self, had_targets: bool, st: &TrayFlashShared) {
+    fn notify_last_target_removed(&self, had_targets: bool, st: &TrayTargetsShared) {
         if had_targets && st.rects.is_empty() && self.owner != 0 {
-            unsafe { PostMessageW(self.owner as HWND, TRAY_FLASH_READY, 0, 0) };
-        }
-    }
-
-    pub fn acknowledge(&mut self, number: usize) {
-        let now = Instant::now();
-        if let Ok(mut st) = self.shared.0.lock() {
-            if let Some(entry) = st.states.iter_mut().find(|s| s.number == number) {
-                entry.acknowledge(now);
-            }
-            st.updates.retain(|&(n, _)| n != number);
+            unsafe { PostMessageW(self.owner as HWND, TRAY_TARGETS_READY, 0, 0) };
         }
     }
 
     pub fn forget(&mut self, number: usize) {
         if let Ok(mut st) = self.shared.0.lock() {
             let had_targets = !st.rects.is_empty();
-            st.states.retain(|s| s.number != number);
             st.rects.retain(|&(n, _)| n != number);
-            st.updates.retain(|&(n, _)| n != number);
             self.notify_last_target_removed(had_targets, &st);
         }
     }
@@ -1125,14 +928,6 @@ impl TrayFlash {
         }
     }
 
-    pub fn take_updates(&mut self) -> Vec<(usize, bool)> {
-        if let Ok(mut st) = self.shared.0.lock() {
-            std::mem::take(&mut st.updates)
-        } else {
-            Vec::new()
-        }
-    }
-
     fn hit_test(&self, point: POINT) -> Option<(usize, RECT)> {
         let st = self.shared.0.lock().ok()?;
         let mut hits = st
@@ -1156,7 +951,7 @@ impl NativeClick {
         }
     }
     // 只在按下时命中后台维护的唯一矩形后才查询 Shell，空闲时无需查询光标或窗口。
-    pub unsafe fn poll(&mut self, clients: &[Client], tray: &TrayFlash) -> Option<usize> {
+    pub unsafe fn poll(&mut self, clients: &[Client], tray: &TrayTargets) -> Option<usize> {
         let down = primary_mouse_down();
         if self.down == down {
             return None;
@@ -1220,35 +1015,15 @@ fn hidden_icons_share_the_overflow_button() {
 }
 
 #[test]
-fn alert_frame_is_a_legible_red_exclamation_at_tray_sizes() {
-    for side in [16usize, 20, 24, 32, 48] {
-        let pixels = render_badge_pixels("!", side as i32);
-        let red = pixels.iter().filter(|&&p| p == 0xffff3b30).count();
-        assert!(red >= side * side / 2, "insufficient red at {side}px");
-        let mut bands = 0;
-        let mut previous = false;
-        for row in pixels.chunks_exact(side) {
-            let [b, g, r, a] = row[side / 2].to_le_bytes();
-            let white = a == 255 && r > 200 && g > 200 && b > 200;
-            if white && !previous {
-                bands += 1;
-            }
-            previous = white;
-        }
-        assert_eq!(bands, 2, "missing stem or dot at {side}px");
-    }
-}
-
-#[test]
-fn tray_pulse_alternates_base_and_visible_alert_icons() {
+fn tray_pulse_alternates_base_and_transparent_frames() {
     unsafe {
         let mut pulse = Pulse::new();
         pulse.base = LoadIconW(null_mut(), IDI_APPLICATION);
         let base = pulse.icon();
         pulse.running = true;
         pulse.tick();
-        let alert = pulse.icon();
-        assert!(!alert.is_null() && alert != base);
+        let blank = pulse.icon();
+        assert!(!blank.is_null() && blank != base);
         assert_eq!(pulse.state_bits(), 3);
         let dc = CreateCompatibleDC(null_mut());
         let dib = BITMAPINFO {
@@ -1266,20 +1041,23 @@ fn tray_pulse_alternates_base_and_visible_alert_icons() {
         let surf = CreateDIBSection(dc, &dib, DIB_RGB_COLORS, &mut ptr, null_mut(), 0);
         let old = SelectObject(dc, surf);
         let pixels = std::slice::from_raw_parts_mut(ptr.cast::<u32>(), 32 * 32);
-        pixels.fill(0xff10aa50);
-        assert_ne!(DrawIconEx(dc, 0, 0, alert, 32, 32, 0, null_mut(), 3), 0);
-        GdiFlush();
-        let red = pixels.iter().filter(|&&p| p & 0xffffff == 0xff3b30).count();
-        let white = pixels.iter().filter(|&&p| p & 0xffffff == 0xffffff).count();
+        for side in [16, 20, 24, 32] {
+            pixels.fill(0xff10aa50);
+            assert_ne!(DrawIconEx(dc, 0, 0, blank, side, side, 0, null_mut(), 3), 0);
+            GdiFlush();
+            for &pixel in pixels.iter() {
+                let [b, g, r, _] = pixel.to_le_bytes();
+                assert!(b.abs_diff(0x50) <= 1 && g.abs_diff(0xaa) <= 1 && r.abs_diff(0x10) <= 1);
+            }
+        }
         SelectObject(dc, old);
         DeleteObject(surf);
         DeleteDC(dc);
-        assert!(red > 512 && white > 24);
         pulse.tick();
         assert_eq!(pulse.icon(), base);
         assert_eq!(pulse.state_bits(), 1);
         pulse.tick();
-        assert_eq!(pulse.icon(), alert);
+        assert_eq!(pulse.icon(), blank);
         pulse.running = false;
         pulse.tick();
         assert_eq!(pulse.icon(), base);
@@ -1318,7 +1096,7 @@ fn badge_icon_rendering_and_overlay_api() {
     assert_eq!(badge_label(99).as_deref(), Some("9+"));
     unsafe {
         for label in ["1", "5", "9+"] {
-            let icon = create_badge_icon(label, 32);
+            let icon = create_icon_frame(Some(label), 32);
             assert!(!icon.is_null());
             let dc = CreateCompatibleDC(null_mut());
             let dib = BITMAPINFO {
@@ -1358,6 +1136,9 @@ fn badge_icon_rendering_and_overlay_api() {
             DeleteObject(surf);
             DeleteDC(dc);
             DestroyIcon(icon);
+        }
+        if GetShellWindow().is_null() {
+            return; // Service desktop: no Explorer taskbar to accept overlays.
         }
         // 验证 ITaskbarList3 COM 初始化与安全设置/清除。
         let w = CreateWindowExW(
@@ -1438,21 +1219,21 @@ fn taskbar_attention_stops_while_hidden_and_resumes_if_still_pending() {
 
 #[test]
 fn tray_empty_rects_back_off_until_a_match_or_refresh() {
-    let mut st = TrayFlashShared::default();
-    assert_eq!(st.poll_interval(), FLASH_POLL_INTERVAL);
-    for ms in [220, 440, 880, 1760, 1760] {
+    let mut st = TrayTargetsShared::default();
+    assert_eq!(st.poll_interval(), TRAY_RECT_INTERVAL);
+    for ms in [800, 1600, 3200, 3200, 3200] {
         st.update_rects(vec![]);
         assert_eq!(st.poll_interval(), Duration::from_millis(ms));
     }
     st.update_rects(vec![(1, RECT::default())]);
-    assert_eq!(st.poll_interval(), FLASH_POLL_INTERVAL);
+    assert_eq!(st.poll_interval(), TRAY_RECT_INTERVAL);
     for _ in 0..300 {
         st.update_rects(vec![]);
     }
-    assert_eq!(st.poll_interval(), Duration::from_millis(1760));
+    assert_eq!(st.poll_interval(), Duration::from_millis(3200));
     st.refresh();
     assert!(st.refresh_ids);
-    assert_eq!(st.poll_interval(), FLASH_POLL_INTERVAL);
+    assert_eq!(st.poll_interval(), TRAY_RECT_INTERVAL);
     st.update_rects(vec![]);
     st.update_rects(vec![]);
     assert!(st.sync_clients(vec![TrayClient {
@@ -1461,7 +1242,7 @@ fn tray_empty_rects_back_off_until_a_match_or_refresh() {
         hwnd: 10,
         pid: 100,
     }]));
-    assert_eq!(st.poll_interval(), FLASH_POLL_INTERVAL);
+    assert_eq!(st.poll_interval(), TRAY_RECT_INTERVAL);
 }
 
 #[test]
@@ -1475,7 +1256,7 @@ fn guid_fallback_does_not_guess_from_sidebar_order() {
 
 #[test]
 fn tray_input_tracks_only_transitions_between_empty_and_visible() {
-    let tray = TrayFlash::default();
+    let tray = TrayTargets::default();
     let update = |numbers: &[usize]| {
         let rects = numbers.iter().map(|&n| (n, RECT::default())).collect();
         tray.shared.0.lock().unwrap().update_rects(rects)
@@ -1492,7 +1273,7 @@ fn tray_input_tracks_only_transitions_between_empty_and_visible() {
 
 #[test]
 fn tray_click_requires_a_unique_cached_icon() {
-    let tray = TrayFlash::default();
+    let tray = TrayTargets::default();
     let rect = RECT {
         left: 40,
         top: 100,
@@ -1509,8 +1290,8 @@ fn tray_click_requires_a_unique_cached_icon() {
 }
 
 #[test]
-fn unchanged_snapshots_do_not_wake_the_worker_or_reset_flash_state() {
-    let mut state = TrayFlashShared::default();
+fn unchanged_snapshots_preserve_rects_but_pid_changes_clear_them() {
+    let mut state = TrayTargetsShared::default();
     let client = TrayClient {
         all_attached: true,
         number: 2,
@@ -1518,125 +1299,23 @@ fn unchanged_snapshots_do_not_wake_the_worker_or_reset_flash_state() {
         pid: 100,
     };
     assert!(state.sync_clients(vec![client]));
-    state.states.push(FlashState {
-        number: 2,
-        ..Default::default()
-    });
     state.rects.push((2, RECT::default()));
-    state.updates.push((2, true));
     assert!(!state.sync_clients(vec![client]));
-    assert_eq!(state.updates, [(2, true)]);
+    assert_eq!(state.rects.len(), 1);
     let other = TrayClient { pid: 101, ..client };
     assert!(state.sync_clients(vec![other]));
-    assert!(state.states.is_empty() && state.rects.is_empty() && state.updates.is_empty());
+    assert!(state.rects.is_empty());
     assert!(state.sync_clients(vec![]));
     assert!(!state.sync_clients(vec![]));
-}
-
-#[test]
-fn wechat_tray_contrast_and_blink() {
-    for bg in [0x222324, 0xf4f3f5] {
-        let mut pixels = vec![bg; 400];
-        let blank = wechat_ink(&pixels);
-        assert_eq!(blank, 0);
-        for row in 3..17 {
-            pixels[row * 20 + 4..row * 20 + 16].fill(0x07c160);
-        }
-        let icon = wechat_ink(&pixels);
-        assert_eq!(icon, 168);
-        let mut state = FlashState::default();
-        let t = Instant::now();
-        assert_eq!(state.feed(icon, t), None);
-        assert_eq!(state.feed(icon, t + Duration::from_secs(1)), None);
-        assert_eq!(
-            state.feed(blank, t + Duration::from_millis(1250)),
-            Some(true)
-        );
-        assert_eq!(state.feed(icon, t + Duration::from_millis(1500)), None);
-        assert_eq!(state.feed(icon, t + Duration::from_secs(5)), Some(false));
-    }
-}
-
-#[test]
-fn tray_flash_without_new_pixels_expires_once_per_client() {
-    let now = Instant::now();
-    let mut shared = TrayFlashShared::default();
-    for (number, offset) in [(4, 0), (7, 500)] {
-        let mut state = FlashState {
-            number,
-            ..Default::default()
-        };
-        let t = now + Duration::from_millis(offset);
-        assert_eq!(state.feed(180, t), None);
-        assert_eq!(state.feed(0, t + Duration::from_millis(200)), Some(true));
-        shared.states.push(state);
-    }
-    // Both icons disappear; no further pixel samples are available.
-    for _ in 0..5 {
-        shared.update_rects(Vec::new());
-    }
-    assert_eq!(
-        shared.next_poll(now + Duration::from_secs(3)),
-        Duration::from_millis(200)
-    );
-    shared.expire_signals(now + Duration::from_millis(3200));
-    assert!(shared.updates.is_empty());
-    shared.expire_signals(now + Duration::from_millis(3201));
-    assert_eq!(shared.updates, [(4, false)]);
-    assert!(shared.states[1].flashing);
-    shared.expire_signals(now + Duration::from_secs(4));
-    shared.expire_signals(now + Duration::from_secs(6));
-    assert_eq!(shared.updates, [(4, false), (7, false)]);
-    assert_eq!(
-        shared.next_poll(now + Duration::from_secs(6)),
-        Duration::from_millis(1760)
-    );
-    let t = now + Duration::from_secs(7);
-    assert_eq!(shared.states[0].feed(180, t), None);
-    assert_eq!(
-        shared.states[0].feed(0, t + Duration::from_millis(220)),
-        Some(true)
-    );
-}
-
-#[test]
-fn tray_flash_clock_does_not_cancel_fresh_or_acknowledged_signals() {
-    let t = Instant::now();
-    let mut shared = TrayFlashShared::default();
-    let mut state = FlashState {
-        number: 3,
-        ..Default::default()
-    };
-    assert_eq!(state.feed(170, t), None);
-    assert_eq!(state.feed(0, t + Duration::from_millis(220)), Some(true));
-    assert_eq!(state.feed(170, t + Duration::from_millis(3201)), None);
-    shared.states.push(state);
-    shared.expire_signals(t + Duration::from_millis(3201));
-    assert!(shared.states[0].flashing);
-    shared.states[0].acknowledge(t + Duration::from_millis(3400));
-    shared.expire_signals(t + Duration::from_secs(9));
-    assert!(shared.updates.is_empty());
-}
-
-#[test]
-fn tray_flash_peak_and_retrigger() {
-    let t0 = Instant::now();
-    let mut s = FlashState::default();
-    assert_eq!(s.feed(180, t0), None);
-    assert_eq!(s.feed(175, t0 + Duration::from_millis(150)), None);
-    assert_eq!(s.feed(12, t0 + Duration::from_millis(300)), Some(true));
-    s.acknowledge(t0 + Duration::from_millis(400));
-    assert_eq!(s.feed(10, t0 + Duration::from_millis(800)), None);
-    let t2 = t0 + Duration::from_millis(1800);
-    assert_eq!(s.feed(180, t2), None);
-    assert_eq!(s.feed(8, t2 + Duration::from_millis(150)), Some(true));
-    assert_eq!(s.feed(180, t2 + Duration::from_millis(3500)), Some(false));
 }
 
 #[test]
 fn qt_tray_rectangle() {
     use windows_sys::Win32::UI::Shell::*;
     unsafe {
+        if GetShellWindow().is_null() {
+            return;
+        }
         let class = w!("WeDockTestTrayIconMessageWindowClass");
         let module = GetModuleHandleW(null());
         let wc = WNDCLASSW {

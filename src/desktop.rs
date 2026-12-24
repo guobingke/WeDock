@@ -1,10 +1,14 @@
 use super::*;
+mod displays;
+mod workers;
+pub(super) use displays::{monitor_dpi, parking_origin};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, fs, io, path::PathBuf};
 use windows_sys::Win32::{
     System::Registry::*,
     UI::{Controls::Dialogs::*, Shell::*},
 };
+pub(crate) use workers::{finish_workers, spawn_worker, stopping};
 
 pub const TRAY: u32 = WM_APP + 1;
 pub const OPEN: usize = 201;
@@ -16,18 +20,13 @@ pub const DARK: usize = 206;
 pub const RESTORE_NORMAL: usize = 207;
 pub const OPEN_UNREAD: usize = 208;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BadgeMode {
+    #[default]
     Account,
     Initial,
     Local,
-}
-
-impl Default for BadgeMode {
-    fn default() -> Self {
-        Self::Account
-    }
 }
 
 #[derive(Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -58,6 +57,7 @@ impl AccountProfile {
 #[serde(default)]
 pub struct Settings {
     pub wechat_compat: bool,
+    pub background_badges: bool,
     pub theme: usize,
     pub collapsed: bool,
     pub window: Option<[i32; 4]>,
@@ -75,6 +75,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             wechat_compat: true,
+            background_badges: true,
             theme: 0,
             collapsed: false,
             window: None,
@@ -144,8 +145,31 @@ impl Settings {
             ));
         }
         let temp = path.with_extension("json.tmp");
-        fs::write(&temp, serde_json::to_vec_pretty(self)?)?;
-        fs::rename(temp, path)
+        let bytes = serde_json::to_vec_pretty(self)?;
+        // 同目录临时文件先落盘；只重试短暂的共享/锁冲突，不覆盖损坏配置。
+        let write = || -> io::Result<()> {
+            use std::io::Write;
+            let mut out = fs::File::create(&temp)?;
+            out.write_all(&bytes)?;
+            out.sync_all()?;
+            drop(out);
+            fs::rename(&temp, path)
+        };
+        let mut result = write();
+        for delay in [10, 25, 50] {
+            if !matches!(
+                result.as_ref().err().and_then(io::Error::raw_os_error),
+                Some(32 | 33)
+            ) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(delay));
+            result = write();
+        }
+        if result.is_err() {
+            let _ = fs::remove_file(temp);
+        }
+        result
     }
     pub fn set_note(&mut self, c: &client::Client, note: &str) {
         if let Some(account) = &c.account {
@@ -161,8 +185,22 @@ impl Settings {
         self.profiles.insert(key.clone(), profile);
     }
     pub fn profile_for(&self, c: &client::Client) -> Option<AccountProfile> {
+        let current = c.account.as_ref().unwrap_or(&c.key);
         self.profiles
-            .get(c.account.as_ref().unwrap_or(&c.key))
+            .get(current)
+            .or_else(|| {
+                if c.account.is_some() || c.ambiguous {
+                    return None;
+                }
+                let prefix = format!("{}-0x", c.key);
+                let mut matches = self.profiles.iter().filter(|(key, _)| {
+                    key.strip_prefix(&prefix).is_some_and(|suffix| {
+                        !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_hexdigit())
+                    })
+                });
+                let (_, profile) = matches.next()?;
+                matches.next().is_none().then_some(profile)
+            })
             .cloned()
     }
     pub fn note_for(&self, c: &client::Client) -> Option<String> {
@@ -207,6 +245,11 @@ impl Settings {
                 continue;
             }
             let key = c.account.as_deref().unwrap_or(&c.key).to_string();
+            if !self.profiles.contains_key(&key) {
+                if let Some(profile) = self.profile_for(c) {
+                    self.profiles.insert(key.clone(), profile);
+                }
+            }
             if let Some(account) = &c.account {
                 if !c.note.is_empty() {
                     self.notes.insert(account.clone(), c.note.clone());
@@ -309,17 +352,37 @@ fn startup_command() -> io::Result<String> {
 pub unsafe fn autostart() -> bool {
     string_value(HKEY_CURRENT_USER, RUN, APP).is_some_and(|v| Some(v) == startup_command().ok())
 }
+
+// Only replace our own command pointing to a missing local portable install.
+// Never treat an inaccessible path, unplugged network share or arbitrary Run command as stale.
+fn stale_startup(command: &str) -> bool {
+    let Some(name) = command
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix("\" --startup"))
+    else {
+        return false;
+    };
+    let path = std::path::Path::new(name);
+    path.is_absolute()
+        && !name.starts_with("\\\\")
+        && !name.contains('"')
+        && path
+            .file_name()
+            .is_some_and(|s| s.eq_ignore_ascii_case("WeDock.exe"))
+        && matches!(path.try_exists(), Ok(false))
+}
+
 pub unsafe fn toggle_startup() -> io::Result<()> {
     let command = startup_command()?;
     let result = match string_value(HKEY_CURRENT_USER, RUN, APP) {
         Some(s) if s == command => RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN, APP),
-        Some(_) => {
+        Some(s) if !stale_startup(&s) => {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
                 "已有其他路径的同名启动项，请先在原程序关闭自启。",
             ))
         }
-        None => {
+        _ => {
             let data = wide(&command);
             RegSetKeyValueW(
                 HKEY_CURRENT_USER,
@@ -369,16 +432,52 @@ fn startup_round_trip() {
             .ends_with("\" --startup"));
         toggle_startup().unwrap();
         assert!(!autostart());
+        let write = |command: &str| {
+            let data = wide(command);
+            assert_eq!(
+                RegSetKeyValueW(
+                    HKEY_CURRENT_USER,
+                    RUN,
+                    APP,
+                    REG_SZ,
+                    data.as_ptr().cast(),
+                    (data.len() * 2) as u32
+                ),
+                0
+            );
+        };
+        write("other-program.exe");
+        assert_eq!(
+            toggle_startup().unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        let stale =
+            std::env::temp_dir().join(format!("wedock-deleted-{}/WeDock.exe", std::process::id()));
+        assert!(!stale.exists());
+        write(&format!("\"{}\" --startup", stale.display()));
+        let updated = toggle_startup().is_ok() && autostart();
         assert_eq!(RegDeleteKeyW(HKEY_CURRENT_USER, RUN), 0);
+        assert!(
+            updated,
+            "missing previous portable install prevented autostart"
+        );
     }
 }
 
 unsafe fn installed_path() -> Option<PathBuf> {
-    ["Weixin", "WeChat"].into_iter().find_map(|name| {
-        let key = wide(&format!("Software\\Tencent\\{name}"));
-        let dir = string_value(HKEY_CURRENT_USER, key.as_ptr(), w!("InstallPath"))?;
-        let path = PathBuf::from(dir.trim_matches('"')).join(format!("{name}.exe"));
-        (path.is_absolute() && path.is_file()).then_some(path)
+    [
+        (HKEY_CURRENT_USER, "Software"),
+        (HKEY_LOCAL_MACHINE, "Software"),
+        (HKEY_LOCAL_MACHINE, "Software\\WOW6432Node"),
+    ]
+    .into_iter()
+    .find_map(|(root, base)| {
+        ["Weixin", "WeChat"].into_iter().find_map(|name| {
+            let key = wide(&format!("{base}\\Tencent\\{name}"));
+            let dir = string_value(root, key.as_ptr(), w!("InstallPath"))?;
+            let path = PathBuf::from(dir.trim_matches('"')).join(format!("{name}.exe"));
+            (path.is_absolute() && path.is_file()).then_some(path)
+        })
     })
 }
 
@@ -423,13 +522,7 @@ pub unsafe fn launch(host: HWND, kind: Kind) -> io::Result<bool> {
     Ok(true)
 }
 
-pub unsafe fn tray(
-    host: HWND,
-    op: u32,
-    unread_windows: usize,
-    has_unknown_unread: bool,
-    icon: HICON,
-) -> bool {
+pub unsafe fn tray(host: HWND, op: u32, unread_windows: usize, icon: HICON) -> bool {
     let mut data = NOTIFYICONDATAW {
         cbSize: size_of::<NOTIFYICONDATAW>() as _,
         hWnd: host,
@@ -441,8 +534,6 @@ pub unsafe fn tray(
     };
     let tip = if unread_windows == 0 {
         "WeDock".to_string()
-    } else if has_unknown_unread {
-        format!("WeDock · {unread_windows} 个窗口有未读（含未知数量提醒）")
     } else {
         format!("WeDock · {unread_windows} 个窗口有未读消息")
     };
@@ -456,6 +547,10 @@ pub unsafe fn tray(
 #[test]
 fn tray_lifecycle() {
     unsafe {
+        if FindWindowW(w!("Shell_TrayWnd"), null()).is_null() {
+            eprintln!("No Explorer taskbar on this desktop; skipping shell-only tray check.");
+            return;
+        }
         let w = CreateWindowExW(
             0,
             w!("STATIC"),
@@ -473,14 +568,14 @@ fn tray_lifecycle() {
         assert!(!w.is_null());
         let mut pulse = notify::Pulse::new();
         let base = pulse.icon();
-        let added = tray(w, NIM_ADD, 0, false, base);
+        let added = tray(w, NIM_ADD, 0, base);
         pulse.sync(w, true);
         let blank = pulse.icon();
-        let changed = added && tray(w, NIM_MODIFY, 2, true, blank);
+        let changed = added && tray(w, NIM_MODIFY, 2, blank);
         pulse.tick();
         let normal = pulse.icon();
         pulse.sync(w, false);
-        let removed = added && tray(w, NIM_DELETE, 0, false, base);
+        let removed = added && tray(w, NIM_DELETE, 0, base);
         DestroyWindow(w);
         assert!(!blank.is_null() && base != blank);
         assert_eq!(normal, base);
@@ -503,17 +598,13 @@ pub unsafe fn menu(host: HWND, theme: usize, dark: bool, unread_total: u32, anch
             danger: false,
         });
         if unread_total > 0 {
-            let label = match unread_total {
-                1 => "查看未读 (1)",
-                2 => "查看未读 (2)",
-                3 => "查看未读 (3)",
-                4 => "查看未读 (4)",
-                5 => "查看未读 (5)",
-                6 => "查看未读 (6)",
-                7 => "查看未读 (7)",
-                8 => "查看未读 (8)",
-                9 => "查看未读 (9)",
-                _ => "查看未读 (9+)",
+            // Popover rows borrow static strings. Reuse a bounded table, not leaked labels.
+            static LABELS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+            let label = if unread_total > 99 {
+                "查看未读 (99+)"
+            } else {
+                &LABELS.get_or_init(|| (0..=99).map(|n| format!("查看未读 ({n})")).collect())
+                    [unread_total as usize]
             };
             rows.push(ui::PopoverRow::Action {
                 id: OPEN_UNREAD,
@@ -643,11 +734,8 @@ fn account_notes_persist_across_offline_and_restart() {
         account_avatar: None,
         avatar_probe_at: None,
         focus: null_mut(),
-        badge: false,
         badge_count: 0,
-        last_badge: None,
-        flash: None,
-        tray_flash: false,
+        tab_health: Default::default(),
         count: 0,
         pending: None,
         failed: None,
@@ -745,6 +833,9 @@ fn legacy_settings_json_preserves_long_notes_and_falls_back_unknown_theme() {
 #[test]
 fn compatibility_and_account_avatar_default_on() {
     let compat: Settings = serde_json::from_str("{}").unwrap();
+    assert!(compat.background_badges);
+    let strict: Settings = serde_json::from_str(r#"{"background_badges":false}"#).unwrap();
+    assert!(!strict.background_badges && strict.wechat_compat);
     assert!(compat.low_interference(Kind::WeChat));
     assert!(Settings::default().low_interference(Kind::WeChat));
     let disabled: Settings = serde_json::from_str(r#"{"wechat_compat":false}"#).unwrap();

@@ -37,49 +37,63 @@ fn portrait_waits_for_switch_and_only_reads_selected_pane() {
 }
 
 #[test]
-fn covered_rail_is_not_a_read_receipt() {
+fn missing_navigation_is_not_a_read_receipt() {
     use badge::{Badge::*, Observation::*};
     let mut c = test_client(1);
-    for visual in [Dot, Count(1)] {
-        assert!(c.observe(Rail(visual)).0);
-        assert!(!c.observe(Tab(None)).0);
-        assert!(c.badge);
-        assert!(
-            !c.observe(Rail(visual)).1,
-            "switching back must not re-alert"
-        );
-        assert!(c.observe(Rail(None)).0);
-        assert!(!c.badge);
-    }
     c.observe(Tab(Count(3)));
-    c.observe(Rail(Dot));
-    assert_eq!(c.badge_count, 0);
-    assert!(c.badge);
-    c.observe(Tab(Count(2)));
+    for n in 1..=3 {
+        c.observe(MissingTab);
+        assert_eq!(c.tab_health.needs_surface(), n >= 2);
+        assert_eq!(c.badge_count, 3);
+    }
+    // UIA went temporarily missing, but was the last positive source.
     c.observe(Tab(None));
-    assert!(!c.badge);
-    c.observe(Rail(Count(2)));
-    c.observe(Rail(Dot));
+    assert_eq!(c.badge_count, 0);
+    c.observe(Print(Count(4)));
+    c.observe(Tab(None));
+    assert_eq!(c.badge_count, 4);
+    c.observe(Rail(Count(5)));
+    c.observe(Tab(None));
+    assert_eq!(c.badge_count, 5);
+    c.observe(Tab(Count(2)));
+    assert!(!c.tab_health.needs_surface());
     assert_eq!(c.badge_count, 2);
-    c.observe(Rail(Dot));
+    c.observe(Tab(None));
     assert_eq!(c.badge_count, 0);
 }
 
 #[test]
-fn transient_shell_flash_expires_without_clearing_a_badge() {
+fn pure_dots_never_create_an_alert() {
+    use badge::{Badge::*, Observation::*};
     let mut c = test_client(1);
-    let now = Instant::now();
-    c.flash = Some(now);
-    assert!(!c.expire_flash(now));
-    c.set_badge(badge::Badge::Count(1));
-    c.pending = Some(now);
-    assert!(c.expire_flash(now + Duration::from_secs(31)));
-    assert!(c.flash.is_none() && c.badge && c.pending.is_some());
-    c.set_badge(badge::Badge::None);
-    c.flash = Some(now);
-    c.pending = Some(now);
-    assert!(c.expire_flash(now + Duration::from_secs(31)));
-    assert!(c.pending.is_none());
+    for dot in [Tab(Dot), Rail(Dot), Print(Dot)] {
+        c.observe(Rail(Count(1)));
+        c.observe(dot);
+        if !matches!(dot, Tab(_)) {
+            assert_eq!(c.badge_count, 1, "ignore one ambiguous OCR frame");
+            c.observe(dot);
+        }
+        assert_eq!(c.badge_count, 0);
+        assert!(c.pending.is_none());
+    }
+}
+
+#[test]
+fn bare_tab_is_not_proof_that_a_renderer_can_be_ignored() {
+    use badge::{Badge::*, Observation::*};
+    let mut c = test_client(1);
+    c.observe(Tab(None));
+    assert!(c.tab_health.needs_surface(), "never seen a number from UIA");
+    c.observe(Rail(Count(2)));
+    c.observe(Rail(None));
+    c.observe(Tab(None));
+    assert!(
+        c.tab_health.needs_surface(),
+        "bare label stayed unreliable after read"
+    );
+    assert_eq!(c.badge_count, 0);
+    c.observe(Tab(Count(4)));
+    assert!(!c.tab_health.needs_surface());
 }
 
 // Run the native host logic on a disposable desktop. No message pump, real
@@ -118,7 +132,7 @@ fn private_host_tracks_update_events_and_rail_focus() {
         check_notifications(&mut app);
         download_events(&mut app);
         if app.tray {
-            desktop::tray(host, NIM_DELETE, 0, false, app.pulse.icon());
+            desktop::tray(host, NIM_DELETE, 0, app.pulse.icon());
         }
         drop(app);
         RENDER.with(|r| *r.borrow_mut() = None);

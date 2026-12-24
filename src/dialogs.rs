@@ -1,5 +1,9 @@
 use super::*;
+pub(crate) mod access;
+pub(crate) mod modal;
+mod panels;
 use client::Kind;
+use modal::{focus_ring, Control, Dialog, Panel, REFRESH};
 #[cfg(test)]
 mod tests;
 use ui::{
@@ -78,19 +82,7 @@ struct ConfirmState {
     canvas: Canvas,
 }
 
-fn confirm_hit(dx: f32, dy: f32) -> i32 {
-    if (352.0..=384.0).contains(&dx) && (18.0..=50.0).contains(&dy) {
-        1
-    } else if (194.0..=278.0).contains(&dx) && (144.0..=182.0).contains(&dy) {
-        2
-    } else if (288.0..=376.0).contains(&dx) && (144.0..=182.0).contains(&dy) {
-        3
-    } else {
-        0
-    }
-}
-
-unsafe fn paint_confirm(w: HWND, dc: HDC, st: &mut ConfirmState) {
+unsafe fn paint_confirm(w: HWND, dc: HDC, st: &mut ConfirmState, focus: i32) {
     let r = rect(w);
     let dpi = GetDpiForWindow(w).max(96);
     if !st.canvas.begin(dc, r, dpi) {
@@ -128,7 +120,9 @@ unsafe fn paint_confirm(w: HWND, dc: HDC, st: &mut ConfirmState) {
     );
     st.canvas
         .text("取消", [194.0, 144.0, 84.0, 38.0], F_BTN, p.ink);
-    let ok_bg = if st.danger {
+    let ok_bg = if p.high_contrast {
+        p.accent
+    } else if st.danger {
         if st.hover == 3 {
             0xD93654
         } else {
@@ -139,96 +133,16 @@ unsafe fn paint_confirm(w: HWND, dc: HDC, st: &mut ConfirmState) {
     } else {
         p.accent
     };
-    let ok_fg = if st.danger { 0xFFFFFF } else { p.on_accent };
+    let ok_fg = if st.danger && !p.high_contrast {
+        0xFFFFFF
+    } else {
+        p.on_accent
+    };
     st.canvas.fill([288.0, 144.0, 88.0, 38.0], 19.0, ok_bg);
     st.canvas
         .text(&st.confirm_label, [288.0, 144.0, 88.0, 38.0], F_BTN, ok_fg);
+    focus_ring(st, &st.canvas, focus, p);
     st.canvas.finish(w);
-}
-
-unsafe extern "system" fn confirm_proc(w: HWND, m: u32, wp: usize, lp: isize) -> isize {
-    let ptr = GetWindowLongPtrW(w, GWLP_USERDATA) as *mut ConfirmState;
-    if ptr.is_null() {
-        return DefWindowProcW(w, m, wp, lp);
-    }
-    let st = &mut *ptr;
-    match m {
-        WM_ERASEBKGND => return 1,
-        WM_PAINT => {
-            let mut ps = PAINTSTRUCT::default();
-            let dc = BeginPaint(w, &mut ps);
-            paint_confirm(w, dc, st);
-            EndPaint(w, &ps);
-            return 0;
-        }
-        WM_PRINTCLIENT => {
-            paint_confirm(w, wp as HDC, st);
-            return 0;
-        }
-        WM_MOUSEMOVE => {
-            let dpi = GetDpiForWindow(w).max(96) as f32;
-            let hit = confirm_hit(
-                (lp & 0xffff) as i16 as f32 * 96.0 / dpi,
-                ((lp >> 16) as i16 as f32) * 96.0 / dpi,
-            );
-            if st.hover != hit {
-                st.hover = hit;
-                InvalidateRect(w, null(), 0);
-            }
-            return 0;
-        }
-        WM_LBUTTONUP => {
-            let dpi = GetDpiForWindow(w).max(96) as f32;
-            match confirm_hit(
-                (lp & 0xffff) as i16 as f32 * 96.0 / dpi,
-                ((lp >> 16) as i16 as f32) * 96.0 / dpi,
-            ) {
-                1 | 2 => {
-                    st.done = true;
-                    PostMessageW(w, WM_NULL, 0, 0);
-                }
-                3 => {
-                    st.accepted = true;
-                    st.done = true;
-                    PostMessageW(w, WM_NULL, 0, 0);
-                }
-                _ => {}
-            }
-            return 0;
-        }
-        WM_COMMAND => match wp as u16 {
-            x if x == IDOK as u16 => {
-                st.accepted = true;
-                st.done = true;
-                PostMessageW(w, WM_NULL, 0, 0);
-                return 0;
-            }
-            x if x == IDCANCEL as u16 => {
-                st.done = true;
-                PostMessageW(w, WM_NULL, 0, 0);
-                return 0;
-            }
-            _ => {}
-        },
-        WM_KEYDOWN if wp as u16 == VK_RETURN => {
-            st.accepted = true;
-            st.done = true;
-            PostMessageW(w, WM_NULL, 0, 0);
-            return 0;
-        }
-        WM_KEYDOWN if wp as u16 == VK_ESCAPE => {
-            st.done = true;
-            PostMessageW(w, WM_NULL, 0, 0);
-            return 0;
-        }
-        WM_CLOSE => {
-            st.done = true;
-            PostMessageW(w, WM_NULL, 0, 0);
-            return 0;
-        }
-        _ => {}
-    }
-    DefWindowProcW(w, m, wp, lp)
 }
 
 pub unsafe fn show_confirm(
@@ -246,7 +160,7 @@ pub unsafe fn show_confirm(
     let cls = w!("WeDock.Confirm");
     let wc = WNDCLASSW {
         hInstance: module,
-        lpfnWndProc: Some(confirm_proc),
+        lpfnWndProc: Some(Dialog::<ConfirmState>::proc),
         lpszClassName: cls,
         hCursor: LoadCursorW(null_mut(), IDC_ARROW),
         ..Default::default()
@@ -266,7 +180,7 @@ pub unsafe fn show_confirm(
             y: (hr.top + hr.bottom) / 2,
         },
     );
-    let mut state = ConfirmState {
+    let state = Dialog::new(ConfirmState {
         dark,
         title: title.to_owned(),
         body: body.to_owned(),
@@ -276,7 +190,7 @@ pub unsafe fn show_confirm(
         accepted: false,
         done: false,
         canvas,
-    };
+    });
     let dlg = CreateWindowExW(
         0,
         cls,
@@ -294,18 +208,14 @@ pub unsafe fn show_confirm(
     if dlg.is_null() {
         return false;
     }
-    SetWindowLongPtrW(
-        dlg,
-        GWLP_USERDATA,
-        (&mut state as *mut ConfirmState) as isize,
-    );
+    state.bind(dlg);
     apply_rounded_window(dlg, dark, palette(dark));
     EnableWindow(owner, 0);
     ShowWindow(dlg, SW_SHOW);
     SetForegroundWindow(dlg);
     SetFocus(dlg);
     let mut msg = MSG::default();
-    while !state.done && IsWindow(dlg) != 0 && crate::modal_message(&mut msg) {
+    while state.running(|s| s.done) && IsWindow(dlg) != 0 && crate::modal_message(&mut msg) {
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
@@ -315,7 +225,7 @@ pub unsafe fn show_confirm(
         DestroyWindow(dlg);
     }
     SetForegroundWindow(owner);
-    state.accepted
+    state.body.into_inner().accepted
 }
 
 // =========================================================================
@@ -327,7 +237,7 @@ struct SettingsState<'a> {
     done: bool,
     next: Option<SettingsAction>,
     canvas: Canvas,
-    on_action: &'a mut dyn FnMut(HWND, SettingsAction) -> SettingsSnap,
+    on_action: Option<&'a mut dyn FnMut(HWND, SettingsAction) -> SettingsSnap>,
 }
 
 unsafe fn draw_switch(c: &Canvas, x: f32, y: f32, on: bool, p: ui::Palette) {
@@ -337,7 +247,7 @@ unsafe fn draw_switch(c: &Canvas, x: f32, y: f32, on: bool, p: ui::Palette) {
         th / 2.0,
         if on {
             p.accent
-        } else if p.dark {
+        } else if p.dark && !p.high_contrast {
             0x757575
         } else {
             p.minor
@@ -346,7 +256,7 @@ unsafe fn draw_switch(c: &Canvas, x: f32, y: f32, on: bool, p: ui::Palette) {
     let knob_x = if on { x + tw - 11.5 } else { x + 11.5 };
     let knob_rgb = if on {
         p.on_accent
-    } else if p.dark {
+    } else if p.dark && !p.high_contrast {
         0xE4E4E4
     } else {
         p.paper
@@ -359,86 +269,7 @@ unsafe fn draw_switch(c: &Canvas, x: f32, y: f32, on: bool, p: ui::Palette) {
 // 20=toggle sidebar, 21=toggle autostart, 22=toggle auto_attach, 23=toggle auto_check_update,
 // 30=manage windows, 31=shortcuts,
 // 40=check update, 41=start/retry download, 42=cancel download, 43=open release page
-fn settings_hit(update: &updater::UpdateView, dx: f32, dy: f32) -> i32 {
-    if (380.0..=412.0).contains(&dx) && (18.0..=50.0).contains(&dy) {
-        return 1;
-    }
-    if (86.0..=152.0).contains(&dy) {
-        if (24.0..=146.0).contains(&dx) {
-            return 10;
-        }
-        if (154.0..=276.0).contains(&dx) {
-            return 11;
-        }
-        if (284.0..=408.0).contains(&dx) {
-            return 12;
-        }
-    }
-    if (168.0..=226.0).contains(&dy) && (24.0..=408.0).contains(&dx) {
-        return 20;
-    }
-    if (226.0..=284.0).contains(&dy) && (24.0..=408.0).contains(&dx) {
-        return 21;
-    }
-    if (284.0..=342.0).contains(&dy) && (24.0..=408.0).contains(&dx) {
-        return 22;
-    }
-    if (342.0..=400.0).contains(&dy) && (24.0..=408.0).contains(&dx) {
-        return 23;
-    }
-    if (416.0..=444.0).contains(&dy) {
-        match update {
-            updater::UpdateView::Idle | updater::UpdateView::UpToDate => {
-                if (312.0..=396.0).contains(&dx) {
-                    return 40;
-                }
-            }
-            updater::UpdateView::Available { .. } => {
-                if (242.0..=298.0).contains(&dx) {
-                    return 43;
-                }
-                if (304.0..=396.0).contains(&dx) {
-                    return 41;
-                }
-            }
-            updater::UpdateView::Downloading { .. } => {
-                if (332.0..=396.0).contains(&dx) {
-                    return 42;
-                }
-            }
-            updater::UpdateView::Error {
-                can_retry_download, ..
-            } => {
-                if (242.0..=298.0).contains(&dx) {
-                    return 43;
-                }
-                if (308.0..=396.0).contains(&dx) {
-                    return if *can_retry_download { 41 } else { 40 };
-                }
-            }
-            updater::UpdateView::Checking | updater::UpdateView::Applying { .. } => {}
-        }
-    }
-    if (498.0..=530.0).contains(&dy) {
-        if (24.0..=112.0).contains(&dx) {
-            return 30;
-        }
-        if (156.0..=236.0).contains(&dx) {
-            return 31;
-        }
-    }
-    if (564.0..=602.0).contains(&dy) {
-        if (24.0..=110.0).contains(&dx) {
-            return 3;
-        }
-        if (324.0..=408.0).contains(&dx) {
-            return 2;
-        }
-    }
-    0
-}
-
-unsafe fn paint_settings(w: HWND, dc: HDC, st: &mut SettingsState<'_>) {
+unsafe fn paint_settings(w: HWND, dc: HDC, st: &mut SettingsState<'_>, focus: i32) {
     let r = rect(w);
     let dpi = GetDpiForWindow(w).max(96);
     if !st.canvas.begin(dc, r, dpi) {
@@ -490,7 +321,7 @@ unsafe fn paint_settings(w: HWND, dc: HDC, st: &mut SettingsState<'_>) {
         ),
     ] {
         let box_ = [x, 86.0, 122.0, 66.0];
-        let bg = if active && p.dark {
+        let bg = if active && p.dark && !p.high_contrast {
             0x383C46
         } else if st.hover == hit {
             p.hover
@@ -655,7 +486,7 @@ unsafe fn paint_settings(w: HWND, dc: HDC, st: &mut SettingsState<'_>) {
             st.canvas
                 .text(&msg, [36.0, 446.0, 360.0, 18.0], F_SUB, p.minor);
             st.canvas.fill([36.0, 471.0, 360.0, 6.0], 3.0, p.divider);
-            let fill_w = (360.0 * frac).max(6.0).min(360.0);
+            let fill_w = (360.0 * frac).clamp(6.0, 360.0);
             st.canvas.fill([36.0, 471.0, fill_w, 6.0], 3.0, p.accent);
         }
         updater::UpdateView::Applying { version } => {
@@ -720,155 +551,8 @@ unsafe fn paint_settings(w: HWND, dc: HDC, st: &mut SettingsState<'_>) {
     );
     st.canvas
         .text("完成", [324.0, 564.0, 84.0, 38.0], F_BTN, p.on_accent);
+    focus_ring(st, &st.canvas, focus, p);
     st.canvas.finish(w);
-}
-
-unsafe extern "system" fn settings_proc(w: HWND, m: u32, wp: usize, lp: isize) -> isize {
-    let ptr = GetWindowLongPtrW(w, GWLP_USERDATA) as *mut SettingsState<'static>;
-    if ptr.is_null() {
-        return DefWindowProcW(w, m, wp, lp);
-    }
-    let st = &mut *ptr;
-    match m {
-        WM_ERASEBKGND => return 1,
-        WM_PAINT => {
-            let mut ps = PAINTSTRUCT::default();
-            let dc = BeginPaint(w, &mut ps);
-            paint_settings(w, dc, st);
-            EndPaint(w, &ps);
-            return 0;
-        }
-        WM_PRINTCLIENT => {
-            paint_settings(w, wp as HDC, st);
-            return 0;
-        }
-        ui::DIALOG_REFRESH => {
-            st.snap = (st.on_action)(w, SettingsAction::Refresh);
-            apply_rounded_window(w, st.snap.dark, palette(st.snap.dark));
-            if matches!(st.snap.update, updater::UpdateView::Applying { .. }) {
-                st.done = true;
-                PostMessageW(w, WM_NULL, 0, 0);
-            } else {
-                InvalidateRect(w, null(), 0);
-            }
-            return 0;
-        }
-        WM_NCHITTEST => {
-            let mut pt = POINT {
-                x: (lp & 0xffff) as i16 as i32,
-                y: ((lp >> 16) & 0xffff) as i16 as i32,
-            };
-            ScreenToClient(w, &mut pt);
-            let dpi = GetDpiForWindow(w).max(96) as f32;
-            let (dx, dy) = (pt.x as f32 * 96.0 / dpi, pt.y as f32 * 96.0 / dpi);
-            if dy < 54.0 && settings_hit(&st.snap.update, dx, dy) == 0 {
-                return HTCAPTION as isize;
-            }
-            return HTCLIENT as isize;
-        }
-        WM_MOUSEMOVE => {
-            let dpi = GetDpiForWindow(w).max(96) as f32;
-            let hit = settings_hit(
-                &st.snap.update,
-                (lp & 0xffff) as i16 as f32 * 96.0 / dpi,
-                ((lp >> 16) as i16 as f32) * 96.0 / dpi,
-            );
-            if st.hover != hit {
-                st.hover = hit;
-                InvalidateRect(w, null(), 0);
-            }
-            return 0;
-        }
-        WM_LBUTTONUP => {
-            let dpi = GetDpiForWindow(w).max(96) as f32;
-            match settings_hit(
-                &st.snap.update,
-                (lp & 0xffff) as i16 as f32 * 96.0 / dpi,
-                ((lp >> 16) as i16 as f32) * 96.0 / dpi,
-            ) {
-                1 | 2 => {
-                    st.done = true;
-                    PostMessageW(w, WM_NULL, 0, 0);
-                }
-                3 => {
-                    st.next = Some(SettingsAction::RequestExit);
-                    st.done = true;
-                    PostMessageW(w, WM_NULL, 0, 0);
-                }
-                10 => {
-                    st.snap = (st.on_action)(w, SettingsAction::SetTheme(desktop::SYSTEM));
-                    apply_rounded_window(w, st.snap.dark, palette(st.snap.dark));
-                    InvalidateRect(w, null(), 0);
-                }
-                11 => {
-                    st.snap = (st.on_action)(w, SettingsAction::SetTheme(desktop::LIGHT));
-                    apply_rounded_window(w, st.snap.dark, palette(st.snap.dark));
-                    InvalidateRect(w, null(), 0);
-                }
-                12 => {
-                    st.snap = (st.on_action)(w, SettingsAction::SetTheme(desktop::DARK));
-                    apply_rounded_window(w, st.snap.dark, palette(st.snap.dark));
-                    InvalidateRect(w, null(), 0);
-                }
-                20 => {
-                    st.snap = (st.on_action)(w, SettingsAction::ToggleSidebar);
-                    InvalidateRect(w, null(), 0);
-                }
-                21 => {
-                    st.snap = (st.on_action)(w, SettingsAction::ToggleAutostart);
-                    InvalidateRect(w, null(), 0);
-                }
-                22 => {
-                    st.snap = (st.on_action)(w, SettingsAction::ToggleAutoAttach);
-                    InvalidateRect(w, null(), 0);
-                }
-                23 => {
-                    st.snap = (st.on_action)(w, SettingsAction::ToggleAutoCheckUpdate);
-                    InvalidateRect(w, null(), 0);
-                }
-                30 => {
-                    st.next = Some(SettingsAction::OpenManage);
-                    st.done = true;
-                    PostMessageW(w, WM_NULL, 0, 0);
-                }
-                31 => {
-                    st.next = Some(SettingsAction::OpenShortcuts);
-                    st.done = true;
-                    PostMessageW(w, WM_NULL, 0, 0);
-                }
-                40 => {
-                    st.snap = (st.on_action)(w, SettingsAction::CheckUpdate);
-                    InvalidateRect(w, null(), 0);
-                }
-                41 => {
-                    st.snap = (st.on_action)(w, SettingsAction::StartUpdate);
-                    InvalidateRect(w, null(), 0);
-                }
-                42 => {
-                    st.snap = (st.on_action)(w, SettingsAction::CancelUpdate);
-                    InvalidateRect(w, null(), 0);
-                }
-                43 => {
-                    st.snap = (st.on_action)(w, SettingsAction::OpenReleasePage);
-                    InvalidateRect(w, null(), 0);
-                }
-                _ => {}
-            }
-            return 0;
-        }
-        WM_KEYDOWN if wp as u16 == VK_ESCAPE => {
-            st.done = true;
-            PostMessageW(w, WM_NULL, 0, 0);
-            return 0;
-        }
-        WM_CLOSE => {
-            st.done = true;
-            PostMessageW(w, WM_NULL, 0, 0);
-            return 0;
-        }
-        _ => {}
-    }
-    DefWindowProcW(w, m, wp, lp)
 }
 
 pub unsafe fn show_settings(
@@ -884,7 +568,7 @@ pub unsafe fn show_settings(
     let cls = w!("WeDock.Settings");
     let wc = WNDCLASSW {
         hInstance: module,
-        lpfnWndProc: Some(settings_proc),
+        lpfnWndProc: Some(Dialog::<SettingsState<'_>>::proc),
         lpszClassName: cls,
         hCursor: LoadCursorW(null_mut(), IDC_ARROW),
         ..Default::default()
@@ -905,14 +589,14 @@ pub unsafe fn show_settings(
         },
     );
     let dark = init.dark;
-    let mut state = SettingsState {
+    let state = Dialog::new(SettingsState {
         snap: init,
         hover: 0,
         done: false,
         next: None,
         canvas,
-        on_action,
-    };
+        on_action: Some(on_action),
+    });
     let dlg = CreateWindowExW(
         0,
         cls,
@@ -931,18 +615,14 @@ pub unsafe fn show_settings(
         return None;
     }
     on_hwnd(dlg);
-    SetWindowLongPtrW(
-        dlg,
-        GWLP_USERDATA,
-        (&mut state as *mut SettingsState<'_>) as isize,
-    );
+    state.bind(dlg);
     apply_rounded_window(dlg, dark, palette(dark));
     EnableWindow(host, 0);
     ShowWindow(dlg, SW_SHOW);
     SetForegroundWindow(dlg);
     SetFocus(dlg);
     let mut msg = MSG::default();
-    while !state.done && IsWindow(dlg) != 0 && crate::modal_message(&mut msg) {
+    while state.running(|s| s.done) && IsWindow(dlg) != 0 && crate::modal_message(&mut msg) {
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
@@ -952,7 +632,7 @@ pub unsafe fn show_settings(
         DestroyWindow(dlg);
     }
     SetForegroundWindow(host);
-    state.next
+    state.body.into_inner().next
 }
 
 // =========================================================================
@@ -968,7 +648,7 @@ struct ManageState<'a> {
     done: bool,
     next: Option<ManageAction>,
     canvas: Canvas,
-    on_action: &'a mut dyn FnMut(ManageAction) -> (Vec<ManageRow>, String),
+    on_action: Option<&'a mut dyn FnMut(ManageAction) -> (Vec<ManageRow>, String)>,
 }
 
 // hit codes:
@@ -1013,7 +693,7 @@ fn manage_hit(st: &ManageState<'_>, dx: f32, dy: f32) -> i32 {
     0
 }
 
-unsafe fn paint_manage(w: HWND, dc: HDC, st: &mut ManageState<'_>) {
+unsafe fn paint_manage(w: HWND, dc: HDC, st: &mut ManageState<'_>, focus: i32) {
     let r = rect(w);
     let dpi = GetDpiForWindow(w).max(96);
     if !st.canvas.begin(dc, r, dpi) {
@@ -1049,6 +729,7 @@ unsafe fn paint_manage(w: HWND, dc: HDC, st: &mut ManageState<'_>) {
             p.minor,
         );
     } else {
+        st.canvas.clip_rows(88., 334., cw);
         for (i, row) in st.rows.iter().enumerate() {
             let y = 88.0 + i as f32 * 60.0 - st.scroll;
             if y + 60.0 < 88.0 || y > 334.0 {
@@ -1112,11 +793,8 @@ unsafe fn paint_manage(w: HWND, dc: HDC, st: &mut ManageState<'_>) {
             st.canvas
                 .fill([24.0, y + 59.0, cw - 48.0, 1.0], 0.0, p.divider);
         }
+        st.canvas.unclip_rows();
     }
-
-    // 底部遮挡带防止列表文字溢出覆盖底部动作栏
-    st.canvas
-        .fill([1.0, 336.0, cw - 2.0, ch - 337.0], 0.0, p.paper);
     if st.hover == 2 {
         st.canvas.fill([18.0, 348.0, 96.0, 30.0], 14.0, p.hover);
     }
@@ -1158,141 +836,8 @@ unsafe fn paint_manage(w: HWND, dc: HDC, st: &mut ManageState<'_>) {
         F_BTN,
         if st.busy { p.minor } else { p.on_accent },
     );
+    focus_ring(st, &st.canvas, focus, p);
     st.canvas.finish(w);
-}
-
-unsafe extern "system" fn manage_proc(w: HWND, m: u32, wp: usize, lp: isize) -> isize {
-    let ptr = GetWindowLongPtrW(w, GWLP_USERDATA) as *mut ManageState<'static>;
-    if ptr.is_null() {
-        return DefWindowProcW(w, m, wp, lp);
-    }
-    let st = &mut *ptr;
-    match m {
-        WM_ERASEBKGND => return 1,
-        WM_PAINT => {
-            let mut ps = PAINTSTRUCT::default();
-            let dc = BeginPaint(w, &mut ps);
-            paint_manage(w, dc, st);
-            EndPaint(w, &ps);
-            return 0;
-        }
-        WM_PRINTCLIENT => {
-            paint_manage(w, wp as HDC, st);
-            return 0;
-        }
-        ui::DIALOG_REFRESH => {
-            let (rows, status) = (st.on_action)(ManageAction::Refresh);
-            st.rows = rows;
-            st.status = status;
-            InvalidateRect(w, null(), 0);
-            return 0;
-        }
-        WM_MOUSEWHEEL => {
-            let delta = ((wp >> 16) as i16) as f32;
-            let max_s = (st.rows.len() as f32 * 60.0 - 246.0).max(0.0);
-            st.scroll = (st.scroll - delta * 0.35).clamp(0.0, max_s);
-            InvalidateRect(w, null(), 0);
-            return 0;
-        }
-        WM_MOUSEMOVE => {
-            let dpi = GetDpiForWindow(w).max(96) as f32;
-            let hit = manage_hit(
-                st,
-                (lp & 0xffff) as i16 as f32 * 96.0 / dpi,
-                ((lp >> 16) as i16 as f32) * 96.0 / dpi,
-            );
-            if st.hover != hit {
-                st.hover = hit;
-                InvalidateRect(w, null(), 0);
-            }
-            return 0;
-        }
-        WM_LBUTTONUP => {
-            if st.busy {
-                return 0;
-            }
-            let dpi = GetDpiForWindow(w).max(96) as f32;
-            let hit = manage_hit(
-                st,
-                (lp & 0xffff) as i16 as f32 * 96.0 / dpi,
-                ((lp >> 16) as i16 as f32) * 96.0 / dpi,
-            );
-            match hit {
-                1 => {
-                    st.done = true;
-                    PostMessageW(w, WM_NULL, 0, 0);
-                }
-                2 => {
-                    let (rows, status) = (st.on_action)(ManageAction::Refresh);
-                    st.rows = rows;
-                    st.status = status;
-                    InvalidateRect(w, null(), 0);
-                }
-                3 => {
-                    st.next = Some(ManageAction::OpenAdd);
-                    st.done = true;
-                    PostMessageW(w, WM_NULL, 0, 0);
-                }
-                4 => {
-                    st.next = Some(ManageAction::BackSettings);
-                    st.done = true;
-                    PostMessageW(w, WM_NULL, 0, 0);
-                }
-                5 => {
-                    // 仅提交确认这一刻处于独立状态的候选窗口 ID，禁用重复提交
-                    let ids: Vec<u64> = st
-                        .rows
-                        .iter()
-                        .filter(|r| !r.embedded)
-                        .map(|r| r.id)
-                        .collect();
-                    if ids.is_empty() {
-                        st.done = true;
-                        PostMessageW(w, WM_NULL, 0, 0);
-                    } else {
-                        st.busy = true;
-                        InvalidateRect(w, null(), 0);
-                        let (rows, status) = (st.on_action)(ManageAction::AttachAll(ids));
-                        st.busy = false;
-                        st.rows = rows;
-                        st.status = status;
-                        InvalidateRect(w, null(), 0);
-                    }
-                }
-                h if h >= 100 => {
-                    let idx = ((h - 100) / 2) as usize;
-                    let is_locate = (h - 100) % 2 == 1;
-                    if let Some(row) = st.rows.get(idx) {
-                        let act = if is_locate {
-                            ManageAction::Locate(row.id)
-                        } else if row.embedded {
-                            ManageAction::Detach(row.id)
-                        } else {
-                            ManageAction::Attach(row.id)
-                        };
-                        let (rows, status) = (st.on_action)(act);
-                        st.rows = rows;
-                        st.status = status;
-                        InvalidateRect(w, null(), 0);
-                    }
-                }
-                _ => {}
-            }
-            return 0;
-        }
-        WM_KEYDOWN if wp as u16 == VK_ESCAPE => {
-            st.done = true;
-            PostMessageW(w, WM_NULL, 0, 0);
-            return 0;
-        }
-        WM_CLOSE => {
-            st.done = true;
-            PostMessageW(w, WM_NULL, 0, 0);
-            return 0;
-        }
-        _ => {}
-    }
-    DefWindowProcW(w, m, wp, lp)
 }
 
 pub unsafe fn show_manage(
@@ -1310,7 +855,7 @@ pub unsafe fn show_manage(
     let cls = w!("WeDock.Manage");
     let wc = WNDCLASSW {
         hInstance: module,
-        lpfnWndProc: Some(manage_proc),
+        lpfnWndProc: Some(Dialog::<ManageState<'_>>::proc),
         lpszClassName: cls,
         hCursor: LoadCursorW(null_mut(), IDC_ARROW),
         ..Default::default()
@@ -1330,7 +875,7 @@ pub unsafe fn show_manage(
             y: (hr.top + hr.bottom) / 2,
         },
     );
-    let mut state = ManageState {
+    let state = Dialog::new(ManageState {
         dark,
         rows,
         status,
@@ -1340,8 +885,8 @@ pub unsafe fn show_manage(
         done: false,
         next: None,
         canvas,
-        on_action,
-    };
+        on_action: Some(on_action),
+    });
     let dlg = CreateWindowExW(
         0,
         cls,
@@ -1360,18 +905,14 @@ pub unsafe fn show_manage(
         return None;
     }
     on_open(dlg);
-    SetWindowLongPtrW(
-        dlg,
-        GWLP_USERDATA,
-        (&mut state as *mut ManageState<'_>) as isize,
-    );
+    state.bind(dlg);
     apply_rounded_window(dlg, dark, palette(dark));
     EnableWindow(host, 0);
     ShowWindow(dlg, SW_SHOW);
     SetForegroundWindow(dlg);
     SetFocus(dlg);
     let mut msg = MSG::default();
-    while !state.done && IsWindow(dlg) != 0 && crate::modal_message(&mut msg) {
+    while state.running(|s| s.done) && IsWindow(dlg) != 0 && crate::modal_message(&mut msg) {
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
@@ -1381,19 +922,20 @@ pub unsafe fn show_manage(
         DestroyWindow(dlg);
     }
     SetForegroundWindow(host);
-    state.next
+    state.body.into_inner().next
 }
 
 // =========================================================================
 // 4. 400 DIP 添加账号与具体候选窗口选择弹窗（对齐 orbit.html#add）
 // =========================================================================
 struct AddState<'a> {
+    scroll: f32,
     dark: bool,
     candidates: Vec<ManageRow>,
     hover: i32,
     done: bool,
     canvas: Canvas,
-    on_action: &'a mut dyn FnMut(AddAction) -> (Vec<ManageRow>, bool),
+    on_action: Option<&'a mut dyn FnMut(AddAction) -> (Vec<ManageRow>, bool)>,
 }
 
 // 1=close, 2=launch wechat, 4=refresh, 5=done, 100+i*2=attach, 100+i*2+1=locate
@@ -1404,8 +946,12 @@ fn add_hit(st: &AddState<'_>, dx: f32, dy: f32) -> i32 {
     if (92.0..=196.0).contains(&dy) && (24.0..=376.0).contains(&dx) {
         return 2;
     }
-    for (i, _) in st.candidates.iter().take(3).enumerate() {
-        let y = 238.0 + i as f32 * 52.0;
+    if (238.0..394.0).contains(&dy) {
+        let i = ((dy - 238. + st.scroll) / 52.).floor() as usize;
+        if i >= st.candidates.len() {
+            return 0;
+        }
+        let y = 238.0 + i as f32 * 52.0 - st.scroll;
         if dy >= y && dy < y + 52.0 {
             if (312.0..=376.0).contains(&dx) && (y + 10.0..=y + 42.0).contains(&dy) {
                 return 100 + (i as i32) * 2;
@@ -1426,7 +972,7 @@ fn add_hit(st: &AddState<'_>, dx: f32, dy: f32) -> i32 {
     0
 }
 
-unsafe fn paint_add(w: HWND, dc: HDC, st: &mut AddState<'_>) {
+unsafe fn paint_add(w: HWND, dc: HDC, st: &mut AddState<'_>, focus: i32) {
     let r = rect(w);
     let dpi = GetDpiForWindow(w).max(96);
     if !st.canvas.begin(dc, r, dpi) {
@@ -1489,8 +1035,15 @@ unsafe fn paint_add(w: HWND, dc: HDC, st: &mut AddState<'_>) {
             p.minor,
         );
     } else {
-        for (i, row) in st.candidates.iter().take(3).enumerate() {
-            let y = 238.0 + i as f32 * 52.0;
+        st.canvas.clip_rows(238., 394., cw);
+        for (i, row) in st
+            .candidates
+            .iter()
+            .enumerate()
+            .skip((st.scroll / 52.) as usize)
+            .take(4)
+        {
+            let y = 238.0 + i as f32 * 52.0 - st.scroll;
             st.canvas.draw_wechat_badge(24.0, y + 12.0, 26.0);
             st.canvas
                 .text(&row.name, [58.0, y + 6.0, 180.0, 22.0], F_ACC, p.ink);
@@ -1523,6 +1076,7 @@ unsafe fn paint_add(w: HWND, dc: HDC, st: &mut AddState<'_>) {
             st.canvas
                 .fill([24.0, y + 51.0, cw - 48.0, 1.0], 0.0, p.divider);
         }
+        st.canvas.unclip_rows();
     }
 
     if st.hover == 4 {
@@ -1537,109 +1091,8 @@ unsafe fn paint_add(w: HWND, dc: HDC, st: &mut AddState<'_>) {
     );
     st.canvas
         .text("完成", [292.0, 404.0, 84.0, 38.0], F_BTN, p.ink);
+    focus_ring(st, &st.canvas, focus, p);
     st.canvas.finish(w);
-}
-
-unsafe extern "system" fn add_proc(w: HWND, m: u32, wp: usize, lp: isize) -> isize {
-    let ptr = GetWindowLongPtrW(w, GWLP_USERDATA) as *mut AddState<'static>;
-    if ptr.is_null() {
-        return DefWindowProcW(w, m, wp, lp);
-    }
-    let st = &mut *ptr;
-    match m {
-        WM_ERASEBKGND => return 1,
-        WM_PAINT => {
-            let mut ps = PAINTSTRUCT::default();
-            let dc = BeginPaint(w, &mut ps);
-            paint_add(w, dc, st);
-            EndPaint(w, &ps);
-            return 0;
-        }
-        WM_PRINTCLIENT => {
-            paint_add(w, wp as HDC, st);
-            return 0;
-        }
-        ui::DIALOG_REFRESH => {
-            let (rows, _) = (st.on_action)(AddAction::Refresh);
-            st.candidates = rows;
-            InvalidateRect(w, null(), 0);
-            return 0;
-        }
-        WM_MOUSEMOVE => {
-            let dpi = GetDpiForWindow(w).max(96) as f32;
-            let hit = add_hit(
-                st,
-                (lp & 0xffff) as i16 as f32 * 96.0 / dpi,
-                ((lp >> 16) as i16 as f32) * 96.0 / dpi,
-            );
-            if st.hover != hit {
-                st.hover = hit;
-                InvalidateRect(w, null(), 0);
-            }
-            return 0;
-        }
-        WM_LBUTTONUP => {
-            let dpi = GetDpiForWindow(w).max(96) as f32;
-            match add_hit(
-                st,
-                (lp & 0xffff) as i16 as f32 * 96.0 / dpi,
-                ((lp >> 16) as i16 as f32) * 96.0 / dpi,
-            ) {
-                1 | 5 => {
-                    st.done = true;
-                    PostMessageW(w, WM_NULL, 0, 0);
-                }
-                2 => {
-                    let (rows, close) = (st.on_action)(AddAction::Launch(Kind::WeChat));
-                    st.candidates = rows;
-                    if close {
-                        st.done = true;
-                        PostMessageW(w, WM_NULL, 0, 0);
-                    } else {
-                        InvalidateRect(w, null(), 0);
-                    }
-                }
-                4 => {
-                    let (rows, _) = (st.on_action)(AddAction::Refresh);
-                    st.candidates = rows;
-                    InvalidateRect(w, null(), 0);
-                }
-                h if h >= 100 => {
-                    let idx = ((h - 100) / 2) as usize;
-                    let is_locate = (h - 100) % 2 == 1;
-                    if let Some(row) = st.candidates.get(idx) {
-                        let act = if is_locate {
-                            AddAction::Locate(row.id)
-                        } else {
-                            AddAction::Attach(row.id)
-                        };
-                        let (rows, close) = (st.on_action)(act);
-                        st.candidates = rows;
-                        if close {
-                            st.done = true;
-                            PostMessageW(w, WM_NULL, 0, 0);
-                        } else {
-                            InvalidateRect(w, null(), 0);
-                        }
-                    }
-                }
-                _ => {}
-            }
-            return 0;
-        }
-        WM_KEYDOWN if wp as u16 == VK_ESCAPE => {
-            st.done = true;
-            PostMessageW(w, WM_NULL, 0, 0);
-            return 0;
-        }
-        WM_CLOSE => {
-            st.done = true;
-            PostMessageW(w, WM_NULL, 0, 0);
-            return 0;
-        }
-        _ => {}
-    }
-    DefWindowProcW(w, m, wp, lp)
 }
 
 pub unsafe fn show_add(
@@ -1654,7 +1107,7 @@ pub unsafe fn show_add(
     let cls = w!("WeDock.Add");
     let wc = WNDCLASSW {
         hInstance: module,
-        lpfnWndProc: Some(add_proc),
+        lpfnWndProc: Some(Dialog::<AddState<'_>>::proc),
         lpszClassName: cls,
         hCursor: LoadCursorW(null_mut(), IDC_ARROW),
         ..Default::default()
@@ -1674,18 +1127,19 @@ pub unsafe fn show_add(
             y: (hr.top + hr.bottom) / 2,
         },
     );
-    let mut state = AddState {
+    let state = Dialog::new(AddState {
+        scroll: 0.,
         dark,
         candidates,
         hover: 0,
         done: false,
         canvas,
-        on_action,
-    };
+        on_action: Some(on_action),
+    });
     let dlg = CreateWindowExW(
         0,
         cls,
-        w!("添加窗口"),
+        w!("添加账号"),
         WS_POPUP | WS_CLIPCHILDREN,
         x,
         y,
@@ -1700,18 +1154,14 @@ pub unsafe fn show_add(
         return;
     }
     on_open(dlg);
-    SetWindowLongPtrW(
-        dlg,
-        GWLP_USERDATA,
-        (&mut state as *mut AddState<'_>) as isize,
-    );
+    state.bind(dlg);
     apply_rounded_window(dlg, dark, palette(dark));
     EnableWindow(host, 0);
     ShowWindow(dlg, SW_SHOW);
     SetForegroundWindow(dlg);
     SetFocus(dlg);
     let mut msg = MSG::default();
-    while !state.done && IsWindow(dlg) != 0 && crate::modal_message(&mut msg) {
+    while state.running(|s| s.done) && IsWindow(dlg) != 0 && crate::modal_message(&mut msg) {
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
@@ -1734,19 +1184,17 @@ struct ShortcutsState {
     canvas: Canvas,
 }
 
-fn shortcuts_hit(dx: f32, dy: f32) -> i32 {
-    if (352.0..=384.0).contains(&dx) && (18.0..=50.0).contains(&dy) {
-        1
-    } else if (188.0..=278.0).contains(&dx) && (418.0..=456.0).contains(&dy) {
-        2
-    } else if (288.0..=376.0).contains(&dx) && (418.0..=456.0).contains(&dy) {
-        3
-    } else {
-        0
-    }
-}
-
-unsafe fn paint_shortcuts(w: HWND, dc: HDC, st: &mut ShortcutsState) {
+const SHORTCUTS: [(&str, &str); 8] = [
+    ("只看未读 / 显示全部", "Alt + U"),
+    ("下一个未读", "Alt + ↓"),
+    ("收展侧栏", "Alt + B"),
+    ("打开账号菜单", "Shift + F10"),
+    ("修改备注与标识", "F2"),
+    ("移动账号顺序", "Ctrl + ↑ / ↓"),
+    ("刷新发现窗口", "F5"),
+    ("关闭浮层 / 取消", "Esc"),
+];
+unsafe fn paint_shortcuts(w: HWND, dc: HDC, st: &mut ShortcutsState, focus: i32) {
     let r = rect(w);
     let dpi = GetDpiForWindow(w).max(96);
     if !st.canvas.begin(dc, r, dpi) {
@@ -1778,17 +1226,7 @@ unsafe fn paint_shortcuts(w: HWND, dc: HDC, st: &mut ShortcutsState) {
         p.minor,
     );
 
-    let keys = [
-        ("只看未读 / 显示全部", "Alt + U"),
-        ("下一个未读", "Alt + ↓"),
-        ("收展侧栏", "Alt + B"),
-        ("打开账号菜单", "Shift + F10"),
-        ("修改备注与标识", "F2"),
-        ("移动账号顺序", "Ctrl + ↑ / ↓"),
-        ("刷新发现窗口", "F5"),
-        ("关闭浮层 / 取消", "Esc"),
-    ];
-    for (i, (label, combo)) in keys.iter().enumerate() {
+    for (i, (label, combo)) in SHORTCUTS.iter().enumerate() {
         let y = 90.0 + i as f32 * 39.0;
         st.canvas.text(label, [24.0, y, 220.0, 38.0], F_MENU, p.ink);
         let kw = (st.canvas.measure_text(combo, F_SUB) + 18.0).max(46.0);
@@ -1816,72 +1254,8 @@ unsafe fn paint_shortcuts(w: HWND, dc: HDC, st: &mut ShortcutsState) {
     );
     st.canvas
         .text("完成", [288.0, 418.0, 88.0, 38.0], F_BTN, p.on_accent);
+    focus_ring(st, &st.canvas, focus, p);
     st.canvas.finish(w);
-}
-
-unsafe extern "system" fn shortcuts_proc(w: HWND, m: u32, wp: usize, lp: isize) -> isize {
-    let ptr = GetWindowLongPtrW(w, GWLP_USERDATA) as *mut ShortcutsState;
-    if ptr.is_null() {
-        return DefWindowProcW(w, m, wp, lp);
-    }
-    let st = &mut *ptr;
-    match m {
-        WM_ERASEBKGND => return 1,
-        WM_PAINT => {
-            let mut ps = PAINTSTRUCT::default();
-            let dc = BeginPaint(w, &mut ps);
-            paint_shortcuts(w, dc, st);
-            EndPaint(w, &ps);
-            return 0;
-        }
-        WM_PRINTCLIENT => {
-            paint_shortcuts(w, wp as HDC, st);
-            return 0;
-        }
-        WM_MOUSEMOVE => {
-            let dpi = GetDpiForWindow(w).max(96) as f32;
-            let hit = shortcuts_hit(
-                (lp & 0xffff) as i16 as f32 * 96.0 / dpi,
-                ((lp >> 16) as i16 as f32) * 96.0 / dpi,
-            );
-            if st.hover != hit {
-                st.hover = hit;
-                InvalidateRect(w, null(), 0);
-            }
-            return 0;
-        }
-        WM_LBUTTONUP => {
-            let dpi = GetDpiForWindow(w).max(96) as f32;
-            match shortcuts_hit(
-                (lp & 0xffff) as i16 as f32 * 96.0 / dpi,
-                ((lp >> 16) as i16 as f32) * 96.0 / dpi,
-            ) {
-                1 | 3 => {
-                    st.done = true;
-                    PostMessageW(w, WM_NULL, 0, 0);
-                }
-                2 => {
-                    st.back_to_settings = true;
-                    st.done = true;
-                    PostMessageW(w, WM_NULL, 0, 0);
-                }
-                _ => {}
-            }
-            return 0;
-        }
-        WM_KEYDOWN if wp as u16 == VK_ESCAPE => {
-            st.done = true;
-            PostMessageW(w, WM_NULL, 0, 0);
-            return 0;
-        }
-        WM_CLOSE => {
-            st.done = true;
-            PostMessageW(w, WM_NULL, 0, 0);
-            return 0;
-        }
-        _ => {}
-    }
-    DefWindowProcW(w, m, wp, lp)
 }
 
 pub unsafe fn show_shortcuts(host: HWND, dark: bool) -> bool {
@@ -1892,7 +1266,7 @@ pub unsafe fn show_shortcuts(host: HWND, dark: bool) -> bool {
     let cls = w!("WeDock.Shortcuts");
     let wc = WNDCLASSW {
         hInstance: module,
-        lpfnWndProc: Some(shortcuts_proc),
+        lpfnWndProc: Some(Dialog::<ShortcutsState>::proc),
         lpszClassName: cls,
         hCursor: LoadCursorW(null_mut(), IDC_ARROW),
         ..Default::default()
@@ -1912,13 +1286,13 @@ pub unsafe fn show_shortcuts(host: HWND, dark: bool) -> bool {
             y: (hr.top + hr.bottom) / 2,
         },
     );
-    let mut state = ShortcutsState {
+    let state = Dialog::new(ShortcutsState {
         dark,
         hover: 0,
         back_to_settings: false,
         done: false,
         canvas,
-    };
+    });
     let dlg = CreateWindowExW(
         0,
         cls,
@@ -1936,18 +1310,14 @@ pub unsafe fn show_shortcuts(host: HWND, dark: bool) -> bool {
     if dlg.is_null() {
         return false;
     }
-    SetWindowLongPtrW(
-        dlg,
-        GWLP_USERDATA,
-        (&mut state as *mut ShortcutsState) as isize,
-    );
+    state.bind(dlg);
     apply_rounded_window(dlg, dark, palette(dark));
     EnableWindow(host, 0);
     ShowWindow(dlg, SW_SHOW);
     SetForegroundWindow(dlg);
     SetFocus(dlg);
     let mut msg = MSG::default();
-    while !state.done && IsWindow(dlg) != 0 && crate::modal_message(&mut msg) {
+    while state.running(|s| s.done) && IsWindow(dlg) != 0 && crate::modal_message(&mut msg) {
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
@@ -1957,5 +1327,5 @@ pub unsafe fn show_shortcuts(host: HWND, dark: bool) -> bool {
         DestroyWindow(dlg);
     }
     SetForegroundWindow(host);
-    state.back_to_settings
+    state.body.into_inner().back_to_settings
 }

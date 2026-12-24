@@ -49,6 +49,45 @@ fn remember_retains_hidden_profiles_but_rejects_reused_pids() {
 }
 
 #[test]
+fn legacy_profile_survives_a_save_and_rekey() {
+    let mut s = Settings::default();
+    let mut c = test_client(1);
+    c.key = "10-000000000000000a".into();
+    let key = format!("{}-0x123", c.key);
+    s.profiles.insert(
+        key.clone(),
+        AccountProfile {
+            tone: Some(3),
+            ..Default::default()
+        },
+    );
+    assert_eq!(s.profile_for(&c).and_then(|p| p.tone), Some(3));
+    s.remember_with(std::slice::from_ref(&c), |_| None);
+    assert_eq!(s.profiles[&c.key].tone, Some(3));
+    assert!(!s.profiles.contains_key(&key));
+}
+
+#[test]
+fn failed_atomic_save_preserves_previous_json_and_removes_temp() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let path = std::env::temp_dir().join(format!("wedock-locked-{}.json", std::process::id()));
+    let lock = fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .share_mode(0)
+        .open(&path)
+        .unwrap();
+    let settings = Settings::default();
+    assert!(settings.save_to(&path).is_err());
+    assert!(!path.with_extension("json.tmp").exists());
+    drop(lock);
+    assert!(fs::read(&path).unwrap().is_empty());
+    settings.save_to(&path).unwrap();
+    let _: Settings = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    fs::remove_file(path).unwrap();
+}
+
+#[test]
 fn process_keys_only_match_a_live_process_with_the_same_start_time() {
     for key in ["", "0-0000000000000000", "20-aa", "20-000000000000000z"] {
         assert!(!live_process_key(key, &|_| panic!("invalid key queried")));

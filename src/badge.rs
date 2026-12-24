@@ -4,6 +4,7 @@ use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Condvar, Mutex};
 use windows_sys::Win32::Storage::Xps::{PrintWindow, PW_CLIENTONLY};
 
+#[cfg(feature = "desktop-tests")]
 pub const READY: u32 = WM_APP + 2;
 pub const RESULT_READY: u32 = WM_APP + 14;
 pub const PAUSE_WAIT_TIMEOUT: Duration = Duration::from_millis(300);
@@ -190,6 +191,7 @@ pub struct SampleResult {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Observation {
+    MissingTab,
     Tab(Badge),
     Rail(Badge),
     Print(Badge),
@@ -202,6 +204,22 @@ pub enum Badge {
     Count(u32),
 }
 
+// The sidebar formats values above 99 as "99+". Keep that sentinel identical
+// for window titles, accessibility text and OCR, so a source change won't flash.
+pub(crate) fn parse_counter(text: &str) -> Option<u32> {
+    let digits = text.strip_suffix('+').unwrap_or(text);
+    if !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let n = digits.parse::<u32>().ok()?;
+    if digits == text {
+        Some(n)
+    } else {
+        (n != 0).then_some(if n >= 99 { 100 } else { n })
+    }
+}
+
+#[cfg(feature = "desktop-tests")]
 impl Badge {
     pub fn from_lparam(lp: isize) -> Self {
         if lp < 0 {
@@ -223,6 +241,8 @@ pub struct Request {
     pub root: usize,
     pub allow_full: bool,
     pub allow_rail: bool,
+    pub tab_health: client::TabHealth,
+    pub hinted: bool,
 }
 
 impl Request {
@@ -324,6 +344,12 @@ impl Templates {
             (w!("Microsoft YaHei UI"), -12, 600),
             (w!("Segoe UI"), -12, 400),
             (w!("Segoe UI"), -12, 600),
+            (w!("Segoe UI"), -15, 600),
+            (w!("Segoe UI"), -18, 600),
+            (w!("Segoe UI"), -24, 600),
+            (w!("Microsoft YaHei UI"), -15, 400),
+            (w!("Microsoft YaHei UI"), -18, 400),
+            (w!("Microsoft YaHei UI"), -24, 400),
             (w!("Arial"), -11, 700),
         ] {
             let font = CreateFontW(height, 0, 0, 0, weight, 0, 0, 0, 1, 0, 0, 4, 0, face);
@@ -406,13 +432,16 @@ struct QueueState {
 
 impl QueueState {
     // 只有从空队列变成有待处理请求时才需要唤醒采样线程。
-    fn push(&mut self, req: Request) -> bool {
+    fn push(&mut self, mut req: Request) -> bool {
         let was_empty = self.pending.is_empty();
         if let Some(slot) = self
             .pending
             .iter_mut()
             .find(|r| r.hwnd == req.hwnd && r.pane == req.pane)
         {
+            if slot.pid == req.pid && slot.generation == req.generation {
+                req.hinted |= slot.hinted;
+            }
             *slot = req;
         } else {
             self.pending.push(req);
@@ -449,6 +478,7 @@ impl Drop for Sender {
         let (lock, cvar) = &*self.shared;
         if let Ok(mut q) = lock.lock() {
             q.closed = true;
+            q.pending.clear();
             cvar.notify_one();
         }
     }
@@ -471,11 +501,13 @@ pub fn worker(host: HWND, source: Source) -> Sampler {
     let shared = Arc::new((Mutex::new(QueueState::default()), Condvar::new()));
     let worker_shared = Arc::clone(&shared);
     let (out_tx, out_rx) = mpsc::channel::<SampleResult>();
-    std::thread::spawn(move || {
+    desktop::spawn_worker(move || {
         use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
         let com = source == Source::Navigation
             && unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).is_ok() };
         let mut uia = None;
+        let mut tabs = client::TabCache::default();
+        let mut print_paths = PrintPaths::default();
         let mut templates = None;
         let (lock, cvar) = &*worker_shared;
         loop {
@@ -512,27 +544,48 @@ pub fn worker(host: HWND, source: Source) -> Sampler {
                 }
                 let value = match source {
                     Source::Navigation => {
+                        // Two genuine misses must still be observed before
+                        // isolation. Later probes without a usable surface can
+                        // back off without manufacturing more observations.
+                        if !job.hinted
+                            && !job.allow_full
+                            && !job.allow_rail
+                            && job.tab_health.needs_surface()
+                            && tabs.recent_miss(&job)
+                        {
+                            continue;
+                        }
                         if uia.is_none() && com {
                             uia = client::automation();
                         }
-                        client::navigation_badge(
-                            uia.as_ref(),
-                            hwnd,
-                            job.pid,
-                            job.allow_rail,
-                            &mut templates,
-                        )
+                        let tab =
+                            client::navigation_badge(uia.as_ref(), &mut tabs, &job, &mut templates);
+                        if job.allow_rail || matches!(tab, Some(Observation::Tab(Badge::Count(_))))
+                        {
+                            tab
+                        } else if job.allow_full && job.current() {
+                            // Even Tab(None) is ambiguous on a parked hardware
+                            // renderer. A blank frame isn't a read receipt.
+                            sample(
+                                &job,
+                                templates.get_or_insert_with(|| Templates::build()),
+                                &mut print_paths,
+                            )
+                            .map(Observation::Print)
+                        } else {
+                            tab.or(Some(Observation::MissingTab))
+                        }
                     }
                     Source::WindowPrint => sample(
-                        hwnd,
-                        job.allow_full,
+                        &job,
                         templates.get_or_insert_with(|| Templates::build()),
+                        &mut print_paths,
                     )
                     .map(Observation::Print),
                 };
                 if let Some(observation) = value {
-                    if job.current() {
-                        if out_tx
+                    if job.current()
+                        && out_tx
                             .send(SampleResult {
                                 kind: job.kind,
                                 hwnd: job.hwnd,
@@ -542,13 +595,13 @@ pub fn worker(host: HWND, source: Source) -> Sampler {
                                 observation,
                             })
                             .is_ok()
-                        {
-                            PostMessageW(owner as _, RESULT_READY, 0, 0);
-                        }
+                    {
+                        PostMessageW(owner as _, RESULT_READY, 0, 0);
                     }
                 }
             }
         }
+        drop(tabs);
         drop(uia);
         if com {
             unsafe {
@@ -591,11 +644,17 @@ pub(crate) unsafe fn find_render_subwindow(w: HWND) -> Option<(HWND, i32, i32)> 
     Some((sub, p_sub.x - p_main.x, p_sub.y - p_main.y))
 }
 
+// Remember which path produced a usable frame, never its contents. Recreated
+// render children or a changed docking generation naturally invalidate it.
+#[derive(Default)]
+struct PrintPaths(HashMap<u64, (usize, usize)>);
+
 // 按客户区坐标裁剪并只读取左上角消息图标的角标区，不使用桌面 DC、不落盘。
-unsafe fn sample(w: HWND, allow_full: bool, templates: &Templates) -> Option<Badge> {
+unsafe fn sample(job: &Request, templates: &Templates, paths: &mut PrintPaths) -> Option<Badge> {
+    let w = job.hwnd as HWND;
     let dpi = GetDpiForWindow(w).clamp(96, 480) as i32;
     let px = |n: i32| (n * dpi + 48) / 96;
-    let (left, top, width, height) = (px(20), px(56), px(76), px(124));
+    let (left, top, width, height) = (px(16), px(86), px(59), px(130));
     let dc = CreateCompatibleDC(null_mut());
     if dc.is_null() {
         return None;
@@ -626,7 +685,31 @@ unsafe fn sample(w: HWND, allow_full: bool, templates: &Templates) -> Option<Bad
         std::slice::from_raw_parts_mut(ptr.cast::<u32>(), len).fill(0);
         let out = if IntersectClipRect(dc, tl, tt, tr, tb) > 1 {
             let printed = if let Some(_pw) = try_enter_print_window() {
-                PrintWindow(target, dc, flags) != 0 && GdiFlush() != 0
+                // A switch or detach can occur between attempts on black frames.
+                // Revalidate inside the gate, before every cross-process call.
+                let mut owner = 0;
+                job.current()
+                    && GetWindowThreadProcessId(target, &mut owner) != 0
+                    && owner == job.pid
+                    && (target == w || IsChild(w, target) != 0)
+                    && {
+                        // PW_RENDERFULLCONTENT can bypass the target's WM_PRINT.
+                        // Count calls at source, only on opted-in mock panes.
+                        #[cfg(feature = "desktop-tests")]
+                        {
+                            let pane = job.pane as HWND;
+                            let n = GetPropW(pane, w!("WeDock.Test.Prints")) as usize;
+                            if n > 0 {
+                                SetPropW(
+                                    pane,
+                                    w!("WeDock.Test.Prints"),
+                                    n.saturating_add(1) as HANDLE,
+                                );
+                            }
+                        }
+                        PrintWindow(target, dc, flags) != 0
+                    }
+                    && GdiFlush() != 0
             } else {
                 false
             };
@@ -647,17 +730,29 @@ unsafe fn sample(w: HWND, allow_full: bool, templates: &Templates) -> Option<Bad
         DeleteObject(bmp);
         out
     };
-    // 优先读取渲染子窗口，只有当前可见的微信才允许回退到完整合成帧。
-    let result = find_render_subwindow(w)
-        .and_then(|(sub, ox, oy)| capture(sub, PW_CLIENTONLY, ox, oy))
-        .or_else(|| capture(w, PW_CLIENTONLY, 0, 0))
-        .or_else(|| {
-            if allow_full {
-                capture(w, PW_CLIENTONLY | PW_RENDERFULLCONTENT, 0, 0)
-            } else {
-                None
-            }
-        });
+    let child = find_render_subwindow(w);
+    let id = child.map_or(0, |(sub, _, _)| sub as usize);
+    let mut order = [0, 1, 2];
+    if let Some(&(previous, index)) = paths.0.get(&job.generation) {
+        if previous == id {
+            order[..=index].rotate_right(1);
+        }
+    }
+    let result = order.into_iter().find_map(|index| {
+        // Reset the clip before a fallback with a different client origin.
+        SelectClipRgn(dc, null_mut());
+        let frame = match index {
+            0 => child.and_then(|(sub, ox, oy)| capture(sub, PW_CLIENTONLY, ox, oy)),
+            1 => capture(w, PW_CLIENTONLY, 0, 0),
+            _ if job.allow_full => capture(w, PW_CLIENTONLY | PW_RENDERFULLCONTENT, 0, 0),
+            _ => None,
+        }?;
+        if paths.0.len() >= 64 {
+            paths.0.clear();
+        }
+        paths.0.insert(job.generation, (id, index));
+        Some(frame)
+    });
     DeleteDC(dc);
     result
 }
@@ -741,6 +836,7 @@ fn find_badge_row_in_strip(
 // 微信 4.x 会话列表 UIA 文本未标注单条未读时，仅采样非免打扰可见行头像右上角窄条角标区（不落盘、不读聊天区）。
 pub(crate) unsafe fn find_wechat_badge_row(
     w: HWND,
+    pid: u32,
     rows: &[(i32, i32, i32, i32)],
     templates: &Templates,
 ) -> Option<usize> {
@@ -807,7 +903,16 @@ pub(crate) unsafe fn find_wechat_badge_row(
         let mut out = None;
         let printed = if IntersectClipRect(dc, tl, tt, tr, tb) > 1 {
             if let Some(_pw) = try_enter_print_window() {
-                PrintWindow(target, dc, flags) != 0 && GdiFlush() != 0
+                let mut owner = 0;
+                GetWindowThreadProcessId(w, &mut owner) != 0
+                    && owner == pid
+                    && GetWindowThreadProcessId(target, &mut owner) != 0
+                    && owner == pid
+                    && (target == w || IsChild(w, target) != 0)
+                    && IsHungAppWindow(w) == 0
+                    && IsHungAppWindow(target) == 0
+                    && PrintWindow(target, dc, flags) != 0
+                    && GdiFlush() != 0
             } else {
                 false
             }
@@ -847,6 +952,67 @@ pub(crate) unsafe fn find_wechat_badge_row(
     )
 }
 
+// Try cuts only on unusually wide runs: anti-aliased neighbouring stems
+// occasionally touch. A plus sign by itself must not be split into digits.
+fn read_run(
+    mask: &[f32],
+    stride: usize,
+    start: usize,
+    end: usize,
+    templates: &Templates,
+    depth: u8,
+) -> Option<(String, f32)> {
+    let mut rows = mask
+        .chunks_exact(stride)
+        .enumerate()
+        .filter(|(_, row)| row[start..end].iter().any(|&p| p >= 0.15));
+    let top = rows.next()?.0;
+    let bottom = rows.next_back().map_or(top, |(y, _)| y);
+    let (width, height) = (end - start, bottom - top + 1);
+    if height < 3 {
+        return None;
+    }
+    let mut patch = Vec::with_capacity(width * height);
+    for y in top..=bottom {
+        patch.extend_from_slice(&mask[y * stride + start..y * stride + end]);
+    }
+    let mut best = templates
+        .classify(&patch, width, height)
+        .filter(|(_, score)| *score >= 0.35)
+        .map(|(ch, score)| (ch.to_string(), score));
+    if depth == 0
+        || width <= height
+        || best
+            .as_ref()
+            .is_some_and(|(text, score)| text == "+" && *score >= 0.65)
+    {
+        return best;
+    }
+    // Bounded search around nominal character advances, not every column.
+    for parts in [2, 3] {
+        if parts == 3 && width * 2 < 3 * height {
+            continue;
+        }
+        let center = start + width / parts;
+        for split in center.saturating_sub(1)..=center + 1 {
+            if split <= start + 1 || split + 1 >= end {
+                continue;
+            }
+            let Some((left, l)) = read_run(mask, stride, start, split, templates, 0) else {
+                continue;
+            };
+            let Some((right, r)) = read_run(mask, stride, split, end, templates, depth - 1) else {
+                continue;
+            };
+            let score = l.min(r);
+            if score >= 0.43 && left != "+" && best.as_ref().is_none_or(|(_, s)| score > *s) {
+                best = Some((left + &right, score));
+            }
+        }
+    }
+    best
+}
+
 fn recognize_count(
     pixels: &[u32],
     stride: usize,
@@ -871,7 +1037,16 @@ fn recognize_count(
     let mut col_sum = vec![0.0f32; iw];
     let mut bright_px = 0usize;
     for y in 0..ih {
-        for x in 0..iw {
+        // Ignore white pixels outside the arc of a round badge, including
+        // white chat backgrounds and antialiasing along the perimeter.
+        let row = &pixels[(iy0 + y) * stride + x0..=(iy0 + y) * stride + x1];
+        let Some(left) = row.iter().position(|&p| is_badge_red(p)) else {
+            continue;
+        };
+        let Some(right) = row.iter().rposition(|&p| is_badge_red(p)) else {
+            continue;
+        };
+        for x in left..right.saturating_sub(1) {
             let [b, g, r, _] = pixels[(iy0 + y) * stride + (ix0 + x)].to_le_bytes();
             let v = g.min(b);
             if r > 170 && v >= 132 {
@@ -905,50 +1080,72 @@ fn recognize_count(
     }
     let mut chars = String::new();
     for (sx0, sx1) in segs {
-        let (mut ry0, mut ry1) = (ih, 0usize);
-        for y in 0..ih {
-            for x in sx0..=sx1 {
-                if mask[y * iw + x] >= 0.15 {
-                    ry0 = ry0.min(y);
-                    ry1 = ry1.max(y);
-                }
-            }
-        }
-        if ry1 < ry0 {
-            continue;
-        }
-        let cw = sx1 - sx0 + 1;
-        let ch = ry1 - ry0 + 1;
-        if ch < 3 {
-            continue;
-        }
-        let mut patch = Vec::with_capacity(cw * ch);
-        for y in ry0..=ry1 {
-            for x in sx0..=sx1 {
-                patch.push(mask[y * iw + x]);
-            }
-        }
-        if let Some((c, score)) = templates.classify(&patch, cw, ch) {
-            if score >= 0.35 {
-                chars.push(c);
-            }
-        }
+        let (run, _) = read_run(&mask, iw, sx0, sx1 + 1, templates, 2)?;
+        chars.push_str(&run);
     }
     if chars.is_empty() {
         return None;
     }
-    if chars.ends_with('+') {
-        let prefix = chars.trim_end_matches('+');
-        if let Ok(n) = prefix.parse::<u32>() {
-            return Some(if n >= 99 { 100 } else { n.max(1) });
+    parse_counter(&chars).filter(|&n| n > 0).map(|n| n.min(100))
+}
+
+fn is_badge_red(pixel: u32) -> bool {
+    let [b, g, r, _] = pixel.to_le_bytes();
+    r > 190 && g < 128 && b < 145 && r.saturating_sub(g) > 95 && g.abs_diff(b) < 65
+}
+
+// Select the largest plausible component, never the union with a red
+// avatar edge, a stray pixel, or another unrelated notification dot.
+fn red_component(pixels: &[u32], width: usize, dpi: usize) -> Option<(usize, usize, usize, usize)> {
+    let mut red: Vec<_> = pixels.iter().copied().map(is_badge_red).collect();
+    let mut stack = Vec::new();
+    let mut largest = 0usize;
+    let mut found = None;
+    for i in 0..pixels.len() {
+        if !std::mem::take(&mut red[i]) {
+            continue;
         }
-        return Some(100);
+        stack.push(i);
+        let (mut x0, mut x1, mut y0, mut y1) = (width, 0, usize::MAX, 0);
+        let mut count = 0;
+        while let Some(p) = stack.pop() {
+            let (x, y) = (p % width, p / width);
+            x0 = x0.min(x);
+            x1 = x1.max(x);
+            y0 = y0.min(y);
+            y1 = y1.max(y);
+            count += 1;
+            let mut visit = |n| {
+                if std::mem::take(&mut red[n]) {
+                    stack.push(n);
+                }
+            };
+            if x > 0 {
+                visit(p - 1);
+            }
+            if x + 1 < width {
+                visit(p + 1);
+            }
+            if p >= width {
+                visit(p - width);
+            }
+            if p + width < pixels.len() {
+                visit(p + width);
+            }
+        }
+        let (dx, dy) = (x1 - x0 + 1, y1 - y0 + 1);
+        if count > largest
+            && (4 * dpi..=40 * dpi).contains(&(dx * 96))
+            && (4 * dpi..=24 * dpi).contains(&(dy * 96))
+            && count * 100 >= dx * dy * 25
+            && dx * 2 >= dy
+            && dx <= dy * 4
+        {
+            largest = count;
+            found = Some((x0, x1, y0, y1));
+        }
     }
-    chars
-        .parse::<u32>()
-        .ok()
-        .filter(|&n| n > 0)
-        .map(|n| n.min(100))
+    found
 }
 
 // 判定小块饱和红色并识别其中的数字角标。空白帧不能用作消息已读的依据。
@@ -958,40 +1155,43 @@ pub(crate) fn detect(
     dpi: usize,
     templates: &Templates,
 ) -> Option<Badge> {
-    let mut red = 0;
-    let (mut x0, mut x1, mut y0, mut y1) = (width, 0, usize::MAX, 0);
-    let mut contrast = false;
-    for (i, &p) in pixels.iter().enumerate() {
-        let [b, g, r, _] = p.to_le_bytes();
-        contrast |= (pixels[0] & 0xffffff) != (p & 0xffffff);
-        if r > 190 && g < 128 && b < 145 && r.saturating_sub(g) > 95 && g.abs_diff(b) < 65 {
-            let (x, y) = (i % width, i / width);
-            x0 = x0.min(x);
-            x1 = x1.max(x);
-            y0 = y0.min(y);
-            y1 = y1.max(y);
-            red += 1;
-        }
-    }
-    if !contrast {
+    if width == 0
+        || !pixels.len().is_multiple_of(width)
+        || pixels.iter().all(|&p| (pixels[0] ^ p) & 0xffffff == 0)
+    {
         return None;
     }
-    if red == 0 {
+    let Some((x0, x1, y0, y1)) = red_component(pixels, width, dpi) else {
         return Some(Badge::None);
-    }
+    };
     let (dx, dy) = (x1 - x0 + 1, y1 - y0 + 1);
-    let valid_shape = (4 * dpi..=40 * dpi).contains(&(dx * 96))
-        && (4 * dpi..=24 * dpi).contains(&(dy * 96))
-        && red * 100 >= dx * dy * 25
-        && dx * 2 >= dy
-        && dx <= dy * 4;
-    if !valid_shape {
-        return Some(Badge::None);
+    // The corners outside a small circular dot can look like white strokes
+    // at high DPI. Only a full-size numeric badge is an OCR candidate.
+    if dy * 96 < 12 * dpi || dx * 96 < 12 * dpi {
+        return Some(Badge::Dot);
     }
     if let Some(n) = recognize_count(pixels, width, (x0, x1, y0, y1), templates) {
         Some(Badge::Count(n))
     } else {
         Some(Badge::Dot)
+    }
+}
+
+#[test]
+fn bright_corners_on_muted_dots_are_not_digits() {
+    let templates = unsafe { Templates::build() };
+    for scale in [1, 2, 3, 4] {
+        let w = 16 * scale;
+        let mut pixels = vec![0xffffff; w * w];
+        for y in 0..w {
+            for x in 0..w {
+                let (dx, dy) = (x.abs_diff(w / 2), y.abs_diff(w / 2));
+                if dx * dx + dy * dy <= 16 * scale * scale {
+                    pixels[y * w + x] = 0xfa5151;
+                }
+            }
+        }
+        assert_eq!(detect(&pixels, w, 96 * scale, &templates), Some(Badge::Dot));
     }
 }
 
@@ -1007,11 +1207,11 @@ fn dot_empty_and_blank_frames() {
     }
     assert_eq!(detect(&b, 56, 96, &templates), Some(Badge::Dot));
     b[3700] = 0xfa5151;
-    assert_eq!(detect(&b, 56, 96, &templates), Some(Badge::None));
+    assert_eq!(detect(&b, 56, 96, &templates), Some(Badge::Dot));
 }
 
 #[test]
-fn real_wechat_digit_one_and_multi_digits() {
+fn real_wechat_digit_one_ignores_red_avatar_edge() {
     let templates = unsafe { Templates::build() };
     // 来自真实微信 4.x 侧栏 96 DPI 截图的 15×15 红色数字「1」角标点阵
     let art = [
@@ -1046,6 +1246,98 @@ fn real_wechat_digit_one_and_multi_digits() {
         }
     }
     assert_eq!(detect(&buf, w, 96, &templates), Some(Badge::Count(1)));
+    buf[..w * 4].fill(0xfa5151);
+    assert_eq!(detect(&buf, w, 96, &templates), Some(Badge::Count(1)));
+}
+
+#[test]
+fn multiple_digits_at_fractional_and_high_dpi() {
+    let templates = unsafe { Templates::build() };
+    for dpi in [96, 120, 144, 192] {
+        for (label, expected) in [("10", 10), ("25", 25), ("99+", 100)] {
+            let (pixels, width) = unsafe { draw_number_fixture(label, dpi) };
+            assert_eq!(
+                detect(&pixels, width, dpi, &templates),
+                Some(Badge::Count(expected)),
+                "{label} at {dpi} dpi"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+unsafe fn draw_number_fixture(label: &str, dpi: usize) -> (Vec<u32>, usize) {
+    let px = |dip: usize| ((dip * dpi + 48) / 96) as i32;
+    let (w, h) = (px(43), px(44));
+    let dc = CreateCompatibleDC(null_mut());
+    let info = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: w,
+            biHeight: -h,
+            biPlanes: 1,
+            biBitCount: 32,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut ptr = null_mut();
+    let bitmap = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut ptr, null_mut(), 0);
+    assert!(!bitmap.is_null());
+    let old = SelectObject(dc, bitmap);
+    let mut rect = RECT {
+        left: px(6),
+        top: px(9),
+        right: px(36),
+        bottom: px(25),
+    };
+    let red = CreateSolidBrush(0x5151fa);
+    FillRect(
+        dc,
+        &RECT {
+            left: 0,
+            top: 0,
+            right: w,
+            bottom: h,
+        },
+        GetStockObject(WHITE_BRUSH),
+    );
+    FillRect(dc, &rect, red);
+    let font = CreateFontW(
+        -px(12),
+        0,
+        0,
+        0,
+        600,
+        0,
+        0,
+        0,
+        1,
+        0,
+        0,
+        4,
+        0,
+        w!("Segoe UI"),
+    );
+    let prev = SelectObject(dc, font);
+    SetBkMode(dc, TRANSPARENT as i32);
+    SetTextColor(dc, 0xffffff);
+    DrawTextW(
+        dc,
+        wide(label).as_ptr(),
+        -1,
+        &mut rect,
+        DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+    );
+    GdiFlush();
+    let pixels = std::slice::from_raw_parts(ptr.cast::<u32>(), (w * h) as usize).to_vec();
+    SelectObject(dc, prev);
+    SelectObject(dc, old);
+    DeleteObject(bitmap);
+    DeleteObject(font);
+    DeleteObject(red);
+    DeleteDC(dc);
+    (pixels, w as usize)
 }
 
 #[test]
@@ -1108,6 +1400,8 @@ fn queue_coalesces_by_hwnd_and_pane() {
         root: 1,
         allow_full,
         allow_rail: false,
+        tab_health: Default::default(),
+        hinted: false,
     };
     let mut q = QueueState::default();
     for g in 1..=20 {
@@ -1126,6 +1420,22 @@ fn queue_coalesces_by_hwnd_and_pane() {
     assert_eq!((second.hwnd, second.pane, second.generation), (2, 20, 10));
     assert!(q.pop().is_none());
     assert!(q.push(make(2, 20, 11, false)));
+    q.push(Request {
+        hinted: true,
+        ..make(2, 20, 11, false)
+    });
+    q.push(make(2, 20, 11, true));
+    let merged = q.pop().unwrap();
+    assert!(
+        merged.hinted && merged.allow_full,
+        "poll must preserve a queued alert"
+    );
+    q.push(Request {
+        hinted: true,
+        ..make(2, 20, 11, true)
+    });
+    q.push(make(2, 20, 12, false));
+    assert!(!q.pop().unwrap().hinted, "no alerts across reattachment");
 }
 
 #[test]

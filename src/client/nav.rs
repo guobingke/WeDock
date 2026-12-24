@@ -26,12 +26,7 @@ fn parse_label(label: &str) -> Option<badge::Badge> {
             break;
         }
     }
-    let digits = number.strip_suffix('+').unwrap_or(number);
-    if !digits.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    match digits.parse::<u32>().ok()? {
-        0 if number.ends_with('+') => None,
+    match badge::parse_counter(number)? {
         0 => Some(badge::Badge::None),
         n => Some(badge::Badge::Count(n)),
     }
@@ -80,17 +75,81 @@ unsafe fn read_tab(
     parse_label(&name.to_string())
 }
 
-pub(super) unsafe fn tab_badge(uia: &IUIAutomation, hwnd: HWND, pid: u32) -> Option<badge::Badge> {
+// Worker-local COM references. Cache the element, never its name/count.
+// A reattached window has a new generation even if Windows reuses the HWND.
+#[derive(Default)]
+pub(crate) struct TabCache {
+    entries: HashMap<(usize, u32, u64), CachedTab>,
+}
+
+struct CachedTab {
+    until: Instant,
+    element: Option<IUIAutomationElement>,
+}
+
+impl TabCache {
+    pub(crate) fn recent_miss(&self, job: &badge::Request) -> bool {
+        self.entries
+            .get(&(job.hwnd, job.pid, job.generation))
+            .is_some_and(|entry| entry.element.is_none() && entry.until > Instant::now())
+    }
+
+    pub(super) unsafe fn read(
+        &mut self,
+        uia: &IUIAutomation,
+        job: &badge::Request,
+    ) -> Option<badge::Badge> {
+        let now = Instant::now();
+        self.entries.retain(|_, entry| entry.until > now);
+        let key = (job.hwnd, job.pid, job.generation);
+        let hwnd = job.hwnd as HWND;
+        let mut bounds = RECT::default();
+        if GetClientRect(hwnd, &mut bounds) == 0 {
+            return None;
+        }
+        let dpi = GetDpiForWindow(hwnd) as i32;
+        if let Some(entry) = self.entries.get(&key) {
+            if let Some(tab) = &entry.element {
+                if let Some(value) = read_tab(tab, hwnd, job.pid, dpi, &bounds) {
+                    return Some(value);
+                }
+            } else if !job.hinted && (job.allow_full || job.allow_rail) {
+                // A visual fallback is available. Keep checking pixels while
+                // backing off the costly full tree query on silent providers.
+                return None;
+            }
+        }
+        let found = find_tab(uia, hwnd, job.pid, dpi, &bounds);
+        let (element, value, ttl) = match found {
+            Some((tab, value)) => (Some(tab), Some(value), Duration::from_secs(4)),
+            None => (None, None, Duration::from_millis(950)),
+        };
+        self.entries.insert(
+            key,
+            CachedTab {
+                until: Instant::now() + ttl,
+                element,
+            },
+        );
+        value
+    }
+}
+
+unsafe fn find_tab(
+    uia: &IUIAutomation,
+    hwnd: HWND,
+    pid: u32,
+    dpi: i32,
+    bounds: &RECT,
+) -> Option<(IUIAutomationElement, badge::Badge)> {
     use windows::Win32::System::Variant::VariantClear;
     let owns_window = || {
         let mut actual = 0;
         GetWindowThreadProcessId(hwnd, &mut actual) != 0 && actual == pid
     };
-    let mut bounds = RECT::default();
-    if !owns_window() || IsHungAppWindow(hwnd) != 0 || GetClientRect(hwnd, &mut bounds) == 0 {
+    if !owns_window() || IsHungAppWindow(hwnd) != 0 {
         return None;
     }
-    let dpi = GetDpiForWindow(hwnd) as i32;
     let root = uia
         .ElementFromHandle(windows::Win32::Foundation::HWND(hwnd))
         .ok()?;
@@ -113,8 +172,8 @@ pub(super) unsafe fn tab_badge(uia: &IUIAutomation, hwnd: HWND, pid: u32) -> Opt
             return None;
         }
         let tab = tabs.GetElement(index).ok()?;
-        if let Some(value) = read_tab(&tab, hwnd, pid, dpi, &bounds) {
-            if found.replace(value).is_some() {
+        if let Some(value) = read_tab(&tab, hwnd, pid, dpi, bounds) {
+            if found.replace((tab, value)).is_some() {
                 return None; // ambiguous ownership: preserve the previous signal
             }
         }
@@ -131,7 +190,8 @@ mod tests {
     fn navigation_badge_changes_without_a_title_change() {
         assert_eq!(parse_label("微信 3"), Some(Badge::Count(3)));
         assert_eq!(parse_label("微信"), Some(Badge::None));
-        assert_eq!(parse_label(" 聊天　99+ "), Some(Badge::Count(99)));
+        assert_eq!(parse_label(" 聊天　99+ "), Some(Badge::Count(100)));
+        assert_eq!(parse_label("微信 99"), Some(Badge::Count(99)));
         assert_eq!(parse_label("微信（12）"), Some(Badge::Count(12)));
         assert_eq!(parse_label("Chats (4)"), Some(Badge::Count(4)));
         assert_eq!(parse_label("WeChat 0"), Some(Badge::None));

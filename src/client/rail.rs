@@ -65,43 +65,6 @@ impl Rail {
             inspect(pixels, width)
         })
     }
-
-    // Only the conversation column can provide positive evidence from a
-    // partial crop. Leave portrait and navigation reads all-or-nothing.
-    unsafe fn rows(&self) -> Option<Badge> {
-        let px = |dip: i32| (dip * self.dpi as i32 + 48) / 96;
-        let mut anchor = POINT {
-            x: px(108),
-            y: px(60),
-        };
-        if ClientToScreen(self.hwnd, &mut anchor) == 0 {
-            return None;
-        }
-        let monitor = MonitorFromPoint(anchor, MONITOR_DEFAULTTONULL);
-        let mut info = MONITORINFO {
-            cbSize: size_of::<MONITORINFO>() as u32,
-            ..Default::default()
-        };
-        if GetMonitorInfoW(monitor, &mut info) == 0 {
-            return None;
-        }
-        let available = info.rcWork.bottom - anchor.y;
-        if available <= 0 {
-            return None;
-        }
-        let visible = Self {
-            bottom: self.bottom.min(px(60) + available),
-            ..*self
-        };
-        let complete = column_complete(visible.bottom, self.bottom, px(1180));
-        visible.crop([100, 60, 116, 1180], |data, w| {
-            row_badge(data, w, self.dpi, complete)
-        })
-    }
-}
-
-fn column_complete(visible_bottom: i32, client_bottom: i32, limit: i32) -> bool {
-    visible_bottom >= client_bottom.min(limit)
 }
 
 fn portrait(data: &[u32], w: usize, dpi: usize) -> Option<Avatar> {
@@ -144,7 +107,6 @@ fn portrait(data: &[u32], w: usize, dpi: usize) -> Option<Avatar> {
         y - pad,
         side + 2 * pad,
         side + 2 * pad,
-        Kind::WeChat,
     )
 }
 
@@ -153,93 +115,23 @@ pub(super) unsafe fn avatar(hwnd: HWND, pid: u32) -> Option<Avatar> {
     r.crop([0, 30, 60, 90], |data, w| portrait(data, w, r.dpi))
 }
 
-// The red dot is centered on the right edge of the row portrait. Reject
-// broad red patches (portrait art) and isolated pixels (antialiasing).
-fn has_dot(data: &[u32], w: usize, dpi: usize) -> bool {
-    let px = |d: usize| (d * dpi + 48) / 96;
-    let red = |p: u32| {
-        let [b, g, r, _] = p.to_le_bytes();
-        r > 230 && (50..115).contains(&g) && b.abs_diff(g) < 18
-    };
-    let mut height = 0;
-    let mut widest = 0;
-    for row in data.chunks_exact(w) {
-        let mid = w / 2;
-        if red(row[mid]) {
-            let left = row[..mid].iter().rev().take_while(|p| red(**p)).count();
-            let right = row[mid..].iter().take_while(|p| red(**p)).count();
-            height += 1;
-            widest = widest.max(left + right);
-        } else {
-            if (px(6)..=px(11)).contains(&height)
-                && widest.abs_diff(height) <= px(2)
-                && widest <= px(11)
-            {
-                return true;
-            }
-            height = 0;
-            widest = 0;
-        }
-    }
-    false
-}
-
-fn row_badge(data: &[u32], w: usize, dpi: usize, complete: bool) -> Option<Badge> {
-    if has_dot(data, w, dpi) {
-        Some(Badge::Dot)
-    } else {
-        complete.then_some(Badge::None)
-    }
-}
-
 pub(super) unsafe fn visible_badge(
     hwnd: HWND,
     pid: u32,
     templates: &mut Option<badge::Templates>,
 ) -> Option<Badge> {
     let rail = Rail::new(hwnd, pid)?;
-    let (signal, chat_active) = rail.crop([16, 86, 59, 130], |data, w| {
-        let green = data
-            .iter()
-            .filter(|p| {
-                let [b, g, r, _] = p.to_le_bytes();
-                r < 60 && g > 140 && b > 60 && b < 180
-            })
-            .count();
-        let active = green > rail.dpi * rail.dpi / 160;
+    // Only inspect Weixin's chat tab. Dots on conversation portraits,
+    // service feeds and Discover must never affect notification state.
+    rail.crop([16, 86, 59, 130], |data, w| {
         let templates = templates.get_or_insert_with(|| badge::Templates::build());
-        badge::detect(data, w, rail.dpi, templates).map(|b| (b, active))
-    })?;
-    if signal != Badge::None || !chat_active {
-        return Some(signal);
-    }
-    // A tab may show no number even when the list has red dots. Inspect
-    // only the narrow badge column, never the text or conversation pane.
-    rail.rows()
+        badge::detect(data, w, rail.dpi, templates)
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn sample_limit_is_not_monitor_occlusion() {
-        assert!(column_complete(1440, 1440, 1180));
-        assert!(column_complete(1180, 1440, 1180));
-        assert!(!column_complete(1179, 1440, 1180));
-        assert!(!column_complete(899, 900, 1180));
-    }
-    #[test]
-    fn clipped_column_cannot_clear_a_previous_dot() {
-        let mut pixels = vec![0xeeeeee; 16 * 48];
-        assert_eq!(row_badge(&pixels, 16, 96, false), None);
-        assert_eq!(row_badge(&pixels, 16, 96, true), Some(Badge::None));
-        for y in 10..18 {
-            pixels[y * 16 + 4..y * 16 + 12].fill(0xff4d4f);
-        }
-        assert_eq!(row_badge(&pixels, 16, 96, false), Some(Badge::Dot));
-        assert_eq!(row_badge(&pixels[..16 * 17], 16, 96, false), None);
-    }
-
     #[test]
     fn native_rail_portrait_is_local_to_the_top_square() {
         for dpi in [96, 120, 144, 192, 288] {
@@ -257,24 +149,5 @@ mod tests {
             pixels.fill(0);
             assert!(portrait(&pixels, w, dpi).is_none());
         }
-    }
-
-    #[test]
-    fn row_dots_must_be_small_isolated_and_centered() {
-        let width = 24;
-        let mut pixels = vec![0xeeeeee; width * 200];
-        assert!(!has_dot(&pixels, width, 144));
-        for y in 28..41 {
-            for x in 6..19 {
-                if (x as i32 - 12).pow(2) + (y as i32 - 34).pow(2) <= 36 {
-                    pixels[y * width + x] = 0xff4d4f;
-                }
-            }
-        }
-        assert!(has_dot(&pixels, width, 144));
-        for y in 28..41 {
-            pixels[y * width..y * width + 20].fill(0xfe5050);
-        }
-        assert!(!has_dot(&pixels, width, 144));
     }
 }

@@ -144,7 +144,7 @@ mod tests {
         let now = Instant::now();
         let avatar = || {
             let buf: Vec<u8> = (0..40 * 40 * 4).map(|v| v as u8).collect();
-            crate::client::extract_avatar(&buf, 40, 40, 0, 0, 40, 40, crate::Kind::WeChat).unwrap()
+            crate::client::extract_avatar(&buf, 40, 40, 0, 0, 40, 40).unwrap()
         };
         assert!(apply(&mut cs, 0, &mut s, None, Some(avatar()), now).avatar);
         identify(&mut cs, 0, "B", &mut s);

@@ -1,5 +1,9 @@
 use super::*;
+pub(crate) mod emergency;
+mod events;
+pub(crate) use events::EventHooks;
 mod nav;
+pub(crate) use nav::TabCache;
 mod rail;
 use std::cell::Cell;
 use std::ffi::OsString;
@@ -144,7 +148,7 @@ unsafe extern "system" fn pane_proc(w: HWND, m: u32, wp: usize, lp: isize) -> is
                 FillRect(dc, &r, brush);
                 DeleteObject(brush as _);
             }
-            return 1;
+            1
         }
         WM_PAINT => {
             let mut ps = PAINTSTRUCT::default();
@@ -158,7 +162,7 @@ unsafe extern "system" fn pane_proc(w: HWND, m: u32, wp: usize, lp: isize) -> is
             FillRect(dc, &ps.rcPaint, brush);
             DeleteObject(brush as _);
             EndPaint(w, &ps);
-            return 0;
+            0
         }
         WM_PARENTNOTIFY => {
             let ev = (wp & 0xffff) as u32;
@@ -262,6 +266,32 @@ pub enum SurfaceSync {
     Deferred,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum SurfaceMode {
+    Attached,
+    HardwareOnly,
+    AnyRenderer,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub enum TabHealth {
+    #[default]
+    Normal,
+    MissedOnce,
+    Missing,
+    VisualCount,
+    VisualDotOnce,
+}
+
+impl TabHealth {
+    pub fn needs_surface(self) -> bool {
+        matches!(
+            self,
+            Self::Missing | Self::VisualCount | Self::VisualDotOnce
+        )
+    }
+}
+
 impl Kind {
     pub fn label(self) -> &'static str {
         "微信"
@@ -295,11 +325,8 @@ pub struct Client {
     pub account_avatar: Option<Arc<Avatar>>,
     pub avatar_probe_at: Option<Instant>,
     pub focus: HWND,
-    pub badge: bool,
     pub badge_count: u32,
-    pub last_badge: Option<badge::Observation>,
-    pub flash: Option<Instant>,
-    pub tray_flash: bool,
+    pub tab_health: TabHealth,
     pub count: u32,
     // 按窗口记录本次尚未查看的提醒，拖拽改变顺序不会改变目标。
     pub pending: Option<Instant>,
@@ -307,6 +334,7 @@ pub struct Client {
     pub embedded: Option<Embedded>,
 }
 
+#[derive(Clone)]
 pub struct Embedded {
     pub pane: HWND,
     pub surface: HWND,
@@ -336,10 +364,7 @@ fn parse_title(s: &str) -> Option<u32> {
         }
         for (a, b) in [('(', ')'), ('[', ']'), ('（', '）'), ('【', '】')] {
             if let Some(n) = extra.strip_prefix(a).and_then(|n| n.strip_suffix(b)) {
-                let n = n.strip_suffix('+').unwrap_or(n);
-                if n.bytes().all(|b| b.is_ascii_digit()) {
-                    return n.parse().ok();
-                }
+                return badge::parse_counter(n);
             }
         }
     }
@@ -357,7 +382,7 @@ unsafe fn read_window_text_nonblocking(w: HWND, buf: &mut [u16]) -> usize {
         if module.is_null() {
             return None;
         }
-        GetProcAddress(module, b"InternalGetWindowText\0".as_ptr())
+        GetProcAddress(module, c"InternalGetWindowText".as_ptr().cast())
             .map(|p| std::mem::transmute::<_, InternalGetWindowTextFn>(p))
     });
     if let Some(f) = func {
@@ -398,7 +423,8 @@ fn titles_and_paths() {
         ("微信", 0),
         ("[18] 微信", 18),
         ("WeChat (3)", 3),
-        ("微信（99+）", 99),
+        ("微信（99+）", 100),
+        ("微信（99）", 99),
         ("【6】Weixin", 6),
     ] {
         assert_eq!(parse_title(s), Some(n));
@@ -510,11 +536,8 @@ pub unsafe fn discover() -> Vec<Client> {
                     avatar_probe_at: None,
                     focus: null_mut(),
                     count: 0,
-                    badge: false,
                     badge_count: 0,
-                    last_badge: None,
-                    flash: None,
-                    tray_flash: false,
+                    tab_health: TabHealth::Normal,
                     pending: None,
                     failed: None,
                     embedded: None,
@@ -642,108 +665,84 @@ impl Client {
         }
     }
     pub fn unread(&self) -> bool {
-        self.embedded.is_some()
-            && (self.unread_count() > 0 || self.flash.is_some() || self.badge || self.tray_flash)
-    }
-    pub fn effective_unread_count(&self) -> u32 {
-        let n = self.unread_count();
-        if n > 0 {
-            n
-        } else if self.unread() {
-            // 宿主最小化无法采样具体数字或仅有红点/托盘闪动时，该账号至少保底计 1。
-            1
-        } else {
-            0
-        }
-    }
-    pub fn notify(&mut self) {
-        if self.embedded.is_some() {
-            self.pending = Some(Instant::now());
-        }
+        self.unread_count() > 0
     }
     pub fn acknowledge(&mut self) {
         self.pending = None;
-        self.flash = None;
-        self.tray_flash = false;
     }
-    pub fn expire_flash(&mut self, now: Instant) -> bool {
-        if !self
-            .flash
-            .is_some_and(|t| now.saturating_duration_since(t) >= Duration::from_secs(30))
-        {
-            return false;
-        }
-        self.flash = None;
-        if self.count == 0 && !self.badge && !self.tray_flash {
-            self.pending = None;
-        }
-        true
-    }
-    pub fn set_count(&mut self, count: u32) -> bool {
-        if self.count == count {
-            return false;
-        }
-        if count > self.count.max(self.badge_count) {
-            self.notify();
-        } else if count == 0 && !self.badge && self.badge_count == 0 && !self.tray_flash {
+    // Titles and navigation counters describe the same messages. Only a rise
+    // in the combined count triggers attention; a flash alone is not a count.
+    fn reconcile(&mut self, before: u32) -> (bool, bool) {
+        let after = self.unread_count();
+        if after > before {
+            self.pending = Some(Instant::now());
+        } else if after == 0 {
             self.acknowledge();
         }
+        (after != before, after > before)
+    }
+    pub fn set_count(&mut self, count: u32) -> bool {
+        let before = self.unread_count();
         self.count = count;
-        true
+        self.reconcile(before).0
     }
     pub fn observe(&mut self, sample: badge::Observation) -> (bool, bool) {
         use badge::{Badge, Observation::*};
-        // Bare navigation labels omit muted dots. Occlusion isn't evidence
-        // that the previously visible marker disappeared.
-        if sample == Tab(Badge::None) && matches!(self.last_badge, Some(Rail(_))) && self.badge {
-            return (false, false);
-        }
         let value = match sample {
-            Tab(v) | Rail(v) | Print(v) => v,
+            MissingTab => {
+                self.tab_health = match self.tab_health {
+                    TabHealth::Normal => TabHealth::MissedOnce,
+                    TabHealth::MissedOnce => TabHealth::Missing,
+                    state => state,
+                };
+                return (false, false);
+            }
+            // Some tabs only ever say “微信”. If pixels proved that the
+            // label omits numbers, wait for a real frame or a numeric tab.
+            Tab(Badge::None)
+                if matches!(
+                    self.tab_health,
+                    TabHealth::VisualCount | TabHealth::VisualDotOnce
+                ) =>
+            {
+                return (false, false);
+            }
+            // An empty label alone cannot distinguish a silent provider from
+            // a genuinely empty inbox, even for a software renderer.
+            Tab(Badge::None) => {
+                self.tab_health = TabHealth::Missing;
+                Badge::None
+            }
+            Tab(v) => {
+                self.tab_health = TabHealth::Normal;
+                v
+            }
+            Rail(v @ Badge::Count(_)) | Print(v @ Badge::Count(_)) => {
+                self.tab_health = TabHealth::VisualCount;
+                v
+            }
+            Rail(Badge::Dot) | Print(Badge::Dot)
+                if self.badge_count != 0 && self.tab_health != TabHealth::VisualDotOnce =>
+            {
+                // One ambiguous OCR frame must not reset pending/attention.
+                self.tab_health = TabHealth::VisualDotOnce;
+                return (false, false);
+            }
+            Rail(v) | Print(v) => {
+                self.tab_health = TabHealth::Missing;
+                v
+            }
         };
-        let previous = self.last_badge.replace(sample);
-        // Keep a visual count for one ambiguous frame, never indefinitely.
-        let keep_count = matches!(
-            previous,
-            Some(Rail(Badge::Count(_)) | Print(Badge::Count(_)))
-        );
-        self.apply_badge(value, keep_count)
+        let before = self.unread_count();
+        self.badge_count = match value {
+            Badge::Count(n) => n,
+            Badge::None | Badge::Dot => 0,
+        };
+        self.reconcile(before)
     }
+    #[cfg(feature = "desktop-tests")]
     pub fn set_badge(&mut self, value: badge::Badge) -> (bool, bool) {
         self.observe(badge::Observation::Print(value))
-    }
-    fn apply_badge(&mut self, value: badge::Badge, keep_count: bool) -> (bool, bool) {
-        let (red, n) = match value {
-            badge::Badge::None => (false, 0),
-            // 已有精确数字时，单帧偶发识别为纯红点不清空数字，避免侧栏数字闪烁跳动。
-            badge::Badge::Dot => (true, if keep_count { self.badge_count } else { 0 }),
-            badge::Badge::Count(k) => (true, k),
-        };
-        if self.badge == red && self.badge_count == n {
-            return (false, false);
-        }
-        let mut notify = false;
-        if n > self.badge_count.max(self.count) || (red && !self.unread()) {
-            self.notify();
-            notify = true;
-        } else if !red && self.count == 0 && !self.tray_flash {
-            self.acknowledge();
-        }
-        self.badge = red;
-        self.badge_count = n;
-        (true, notify)
-    }
-    pub fn set_tray_flash(&mut self, active: bool) -> bool {
-        if self.tray_flash == active {
-            return false;
-        }
-        if active {
-            self.notify();
-        } else if self.unread_count() == 0 && !self.badge && self.flash.is_none() {
-            self.acknowledge();
-        }
-        self.tray_flash = active;
-        true
     }
     pub unsafe fn valid(&self) -> bool {
         let mut pid = 0;
@@ -828,7 +827,7 @@ impl Client {
             self.focus = gui.hwndFocus;
         }
         if IsIconic(w) != 0 || IsZoomed(w) != 0 {
-            ShowWindow(w, SW_RESTORE);
+            ShowWindowAsync(w, SW_RESTORE);
         }
         // 保留 WS_MAXIMIZEBOX，使微信 Qt 支持双击标题栏最大化/还原联动。
         let child = (style
@@ -854,6 +853,7 @@ impl Client {
                         | WS_EX_STATICEDGE),
             )
         {
+            emergency::remember(w, self.pid, &saved);
             SetParent(w, pane);
             if GetParent(w) == pane {
                 let policy = 1i32; // DWMNCRP_DISABLED
@@ -870,7 +870,12 @@ impl Client {
                     0,
                     0,
                     0,
-                    SWP_FRAMECHANGED | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                    SWP_FRAMECHANGED
+                        | SWP_NOSIZE
+                        | SWP_NOZORDER
+                        | SWP_NOACTIVATE
+                        | SWP_SHOWWINDOW
+                        | SWP_ASYNCWINDOWPOS,
                 );
                 saved.attached_at = GetTickCount64();
                 self.generation = next_generation();
@@ -880,6 +885,7 @@ impl Client {
             }
         }
         saved.restore(w);
+        emergency::forget(w);
         DestroyWindow(pane);
         let msg = "接入失败。请确认两个程序以相同权限运行，且窗口已从其他管理器弹出。";
         self.failed = Some(msg);
@@ -924,6 +930,7 @@ impl Client {
                 );
             }
         }
+        emergency::forget(self.hwnd);
         DestroyWindow(e.pane);
         if !e.surface.is_null() && IsWindow(e.surface) != 0 {
             DestroyWindow(e.surface);
@@ -933,8 +940,7 @@ impl Client {
         self.embedded = None;
         self.count = 0;
         self.badge_count = 0;
-        self.badge = false;
-        self.last_badge = None;
+        self.tab_health = TabHealth::Normal;
         self.acknowledge();
         true
     }
@@ -943,14 +949,17 @@ impl Client {
     }
     // 硬件渲染子窗或最小化的子窗可能不响应 WM_PRINT。给它们独立的合成表面，
     // 只移动本进程的容器，客户端的直接父窗口不变。返回是否需要重新布局。
-    pub unsafe fn sync_surface(&mut self, host: HWND, live: bool, selected: bool) -> SurfaceSync {
+    pub unsafe fn sync_surface(&mut self, host: HWND, mode: SurfaceMode) -> SurfaceSync {
+        if !self.valid() || IsHungAppWindow(self.hwnd) != 0 {
+            return SurfaceSync::Unchanged;
+        }
         let Some(e) = &mut self.embedded else {
             return SurfaceSync::Unchanged;
         };
         let has_child = |class| !FindWindowExW(self.hwnd, null_mut(), class, null()).is_null();
-        let park = !(live && selected)
+        let park = mode != SurfaceMode::Attached
             && (has_child(w!("MMUIRenderSubWindowHW"))
-                || (!live && has_child(w!("MMUIRenderSubWindow"))));
+                || (mode == SurfaceMode::AnyRenderer && has_child(w!("MMUIRenderSubWindow"))));
         if !park {
             if !e.parked {
                 return SurfaceSync::Unchanged;
@@ -979,7 +988,7 @@ impl Client {
             return SurfaceSync::Unchanged;
         }
         let (width, height) = (r.right, r.bottom);
-        let x = GetSystemMetrics(SM_XVIRTUALSCREEN) - width - 64;
+        let (x, y) = desktop::parking_origin(host, width, height);
         let dpi = GetWindowDpiAwarenessContext(e.pane);
         let valid_reuse = !e.surface.is_null()
             && IsWindow(e.surface) != 0
@@ -987,8 +996,26 @@ impl Client {
         if valid_reuse && e.parked {
             // 显示器增减或位置变化后保持在虚拟桌面之外。
             let mut pos = RECT::default();
-            if GetWindowRect(e.surface, &mut pos) != 0 && pos.left != x {
-                SetWindowPos(e.surface, HWND_BOTTOM, x, 0, width, height, SWP_NOACTIVATE);
+            if GetWindowRect(e.surface, &mut pos) != 0
+                && (pos.left != x
+                    || pos.top != y
+                    || pos.right - pos.left != width
+                    || pos.bottom - pos.top != height)
+            {
+                let pause = badge::pause_guard(badge::PAUSE_WAIT_TIMEOUT);
+                if !pause.is_drained() {
+                    return SurfaceSync::Deferred;
+                }
+                SetWindowPos(e.surface, HWND_BOTTOM, x, y, width, height, SWP_NOACTIVATE);
+                SetWindowPos(
+                    e.pane,
+                    null_mut(),
+                    0,
+                    0,
+                    width,
+                    height,
+                    SWP_NOACTIVATE | SWP_NOZORDER,
+                );
             }
             return SurfaceSync::Unchanged;
         }
@@ -998,6 +1025,9 @@ impl Client {
         }
         if !e.surface.is_null() && !valid_reuse {
             if IsWindow(e.surface) != 0 {
+                if GetParent(e.pane) == e.surface {
+                    return SurfaceSync::Unchanged;
+                }
                 DestroyWindow(e.surface);
             }
             e.surface = null_mut();
@@ -1015,7 +1045,7 @@ impl Client {
                 null(),
                 WS_POPUP | WS_CLIPCHILDREN,
                 x,
-                0,
+                y,
                 width,
                 height,
                 null_mut(),
@@ -1058,7 +1088,7 @@ impl Client {
             surface,
             HWND_BOTTOM,
             x,
-            0,
+            y,
             width,
             height,
             SWP_NOACTIVATE | SWP_SHOWWINDOW,
@@ -1460,7 +1490,6 @@ pub(crate) fn extract_avatar(
     oy: usize,
     rw: usize,
     rh: usize,
-    _kind: Kind,
 ) -> Option<Avatar> {
     if rw < 12
         || rh < 12
@@ -1617,12 +1646,11 @@ unsafe fn avatar_offset(hwnd: HWND, br: windows::Win32::Foundation::RECT) -> Opt
 // 仅在内存中采集左上角头像按钮小矩形。
 unsafe fn capture_avatar_from_rect(
     hwnd: HWND,
-    kind: Kind,
     br: windows::Win32::Foundation::RECT,
     tl: POINT,
 ) -> Option<Avatar> {
     read_visible(hwnd, br, tl, |pixels, w, h| {
-        extract_avatar(pixels, w, h, 0, 0, w, h, kind)
+        extract_avatar(pixels, w, h, 0, 0, w, h)
     })
 }
 
@@ -1731,7 +1759,6 @@ unsafe fn read_visible<T>(
 unsafe fn probe_account(
     uia: &windows::Win32::UI::Accessibility::IUIAutomation,
     hwnd: HWND,
-    kind: Kind,
     want_avatar: bool,
     allow_screen: bool,
 ) -> Option<(Option<String>, Option<Avatar>)> {
@@ -1778,7 +1805,7 @@ unsafe fn probe_account(
     if !want_avatar || !allow_screen {
         return None;
     }
-    let avatar = capture_avatar_from_rect(hwnd, kind, avatar_rect, tl)?;
+    let avatar = capture_avatar_from_rect(hwnd, avatar_rect, tl)?;
     if target.CurrentBoundingRectangle().ok()? != avatar_rect {
         return None;
     }
@@ -2079,7 +2106,7 @@ unsafe fn wechat_table_has_session_cells(
         checked += 1;
         if el
             .CurrentClassName()
-            .is_ok_and(|s| s.to_string() == "mmui::ChatSessionCell")
+            .is_ok_and(|s| s == "mmui::ChatSessionCell")
         {
             return true;
         }
@@ -2232,9 +2259,7 @@ unsafe fn focus_wechat_unread(
     let Ok(root) = uia.ElementFromHandle(windows::Win32::Foundation::HWND(hwnd)) else {
         return None;
     };
-    let Some(list) = ensure_wechat_session_list(uia, &root, scope, cancel_gen) else {
-        return None;
-    };
+    let list = ensure_wechat_session_list(uia, &root, scope, cancel_gen)?;
     let Ok(list_rect) = list.CurrentBoundingRectangle() else {
         return None;
     };
@@ -2308,7 +2333,7 @@ unsafe fn focus_wechat_unread(
         return None;
     }
     let tmpl = templates.get_or_insert_with(|| badge::Templates::build());
-    let idx = badge::find_wechat_badge_row(hwnd, &fallback_rects, tmpl)?;
+    let idx = badge::find_wechat_badge_row(hwnd, scope.pid, &fallback_rects, tmpl)?;
     if !focus_gen_active(cancel_gen) {
         return None;
     }
@@ -2317,10 +2342,7 @@ unsafe fn focus_wechat_unread(
 
 unsafe fn focus_unread_with_retry(
     uia: &windows::Win32::UI::Accessibility::IUIAutomation,
-    host: HWND,
-    pane: HWND,
-    hwnd: HWND,
-    pid: u32,
+    scope: ClickScope,
     after_current: bool,
     last_pos: Option<usize>,
     templates: &mut Option<badge::Templates>,
@@ -2335,15 +2357,9 @@ unsafe fn focus_unread_with_retry(
         if !sleep_until_cancel(delay_ms, cancel_gen) {
             return Some(None); // 已被用户点击对话或新切号取消，立即中止
         }
-        if !is_active_embedded(host, pane, hwnd, pid) {
+        if !is_active_embedded(scope.host, scope.pane, scope.hwnd, scope.pid) {
             return Some(None); // 用户已切走或弹出，直接放弃不再回退
         }
-        let scope = ClickScope {
-            host,
-            pane,
-            hwnd,
-            pid,
-        };
         let found = focus_wechat_unread(uia, scope, after_current, last_pos, templates, cancel_gen);
         if let Some(pos) = found {
             return Some(Some(pos));
@@ -2373,13 +2389,13 @@ pub(crate) unsafe fn automation() -> Option<windows::Win32::UI::Accessibility::I
 
 pub(crate) unsafe fn navigation_badge(
     uia: Option<&windows::Win32::UI::Accessibility::IUIAutomation>,
-    hwnd: HWND,
-    pid: u32,
-    allow_rail: bool,
+    tabs: &mut TabCache,
+    job: &badge::Request,
     templates: &mut Option<badge::Templates>,
 ) -> Option<badge::Observation> {
-    let value = uia.and_then(|api| nav::tab_badge(api, hwnd, pid));
-    if !allow_rail || matches!(value, Some(badge::Badge::Count(_))) {
+    let (hwnd, pid) = (job.hwnd as HWND, job.pid);
+    let value = uia.and_then(|api| tabs.read(api, job));
+    if !job.allow_rail || matches!(value, Some(badge::Badge::Count(_))) {
         return value.map(badge::Observation::Tab);
     }
     // Qt's translucent profile popup covers part of the red counter. While
@@ -2402,7 +2418,7 @@ pub fn account_worker(host: HWND) -> (SyncSender<UiaRequest>, Receiver<AccountRe
     let owner = host as usize;
     let (tx, rx) = mpsc::sync_channel::<UiaRequest>(32);
     let (out_tx, out_rx) = mpsc::channel::<AccountResult>();
-    std::thread::spawn(move || unsafe {
+    desktop::spawn_worker(move || unsafe {
         use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
         // 空启动或没有任何可探测账号时，不加载 UI Automation 组件。
         let Ok(first) = rx.recv() else { return };
@@ -2412,6 +2428,9 @@ pub fn account_worker(host: HWND) -> (SyncSender<UiaRequest>, Receiver<AccountRe
         let mut last_focused: std::collections::HashMap<(usize, u64), usize> =
             std::collections::HashMap::new();
         for job in std::iter::once(first).chain(rx) {
+            if desktop::stopping() {
+                break;
+            }
             if uia.is_none() {
                 uia = automation();
             }
@@ -2423,7 +2442,7 @@ pub fn account_worker(host: HWND) -> (SyncSender<UiaRequest>, Receiver<AccountRe
                     allow_screen,
                     hwnd,
                     pid,
-                    kind,
+                    kind: Kind::WeChat,
                 } => {
                     let hwnd_ptr = hwnd as HWND;
                     let mut cur_pid = 0;
@@ -2436,7 +2455,7 @@ pub fn account_worker(host: HWND) -> (SyncSender<UiaRequest>, Receiver<AccountRe
                     if let Some((account, avatar)) = uia
                         .as_ref()
                         .and_then(|api| {
-                            probe_account(api, hwnd_ptr, kind, avatar_at.is_some(), allow_screen)
+                            probe_account(api, hwnd_ptr, avatar_at.is_some(), allow_screen)
                         })
                         .or_else(|| {
                             if allow_screen && avatar_at.is_some() {
@@ -2480,10 +2499,12 @@ pub fn account_worker(host: HWND) -> (SyncSender<UiaRequest>, Receiver<AccountRe
                     let prev = last_focused.get(&(hwnd, generation)).copied();
                     match focus_unread_with_retry(
                         uia,
-                        owner as HWND,
-                        pane as HWND,
-                        hwnd as HWND,
-                        pid,
+                        ClickScope {
+                            host: owner as HWND,
+                            pane: pane as HWND,
+                            hwnd: hwnd as HWND,
+                            pid,
+                        },
                         after_current,
                         prev,
                         &mut templates,
@@ -2576,7 +2597,8 @@ fn simultaneous_unread_sources_do_not_cancel_each_other() {
         last_screen_pos: Cell::new(None),
     });
     a.observe(Rail(Badge::Dot));
-    assert!(crate::ui::ItemView::from(&a).status.contains("有未读"));
+    assert!(!a.unread() && a.pending.is_none());
+    assert_eq!(crate::ui::ItemView::from(&a).status, "微信 · 已接入");
     a.set_count(3);
     a.acknowledge();
     assert!(
@@ -2584,12 +2606,28 @@ fn simultaneous_unread_sources_do_not_cancel_each_other() {
         "same number is not new mail"
     );
     assert!(a.pending.is_none());
-    assert!(crate::ui::ItemView::from(&a).status.contains("3 条未读"));
-    a.set_tray_flash(true);
+    let row = crate::ui::ItemView::from(&a);
+    assert_eq!(row.status, "微信 · 已接入");
+    assert_eq!(row.count, 3);
     a.set_count(0);
+    assert!(a.unread() && a.pending.is_none());
     a.observe(Tab(Badge::None));
-    assert!(a.unread() && a.pending.is_some());
-    a.set_tray_flash(false);
+    assert!(!a.unread() && a.pending.is_none());
+    a.observe(Print(Badge::Count(1)));
+    assert!(a.observe(Print(Badge::Count(2))).1);
+    a.observe(MissingTab);
+    assert_eq!(a.unread_count(), 2);
+    assert!(a.pending.is_some());
+    a.observe(Print(Badge::Dot));
+    assert_eq!(a.unread_count(), 2);
+    a.acknowledge();
+    assert!(
+        !a.observe(Print(Badge::Count(2))).1,
+        "OCR recovery is not new mail"
+    );
+    assert!(a.pending.is_none());
+    a.observe(Print(Badge::Dot));
+    a.observe(Print(Badge::Dot));
     assert!(!a.unread() && a.pending.is_none());
     a.observe(Rail(Badge::Count(2)));
     a.acknowledge();
@@ -2616,7 +2654,7 @@ fn avatar_circle_extraction_fills_wechat() {
     for y in 14..50 {
         for x in 14..50 {
             let (lx, ly) = (x - 14, y - 14);
-            let corner = (lx < 3 || lx >= 33) && (ly < 3 || ly >= 33);
+            let corner = !(3..33).contains(&lx) && !(3..33).contains(&ly);
             if !corner {
                 let p = (y * w + x) * 4;
                 wx_buf[p] = (80 + lx * 4) as u8;
@@ -2626,7 +2664,7 @@ fn avatar_circle_extraction_fills_wechat() {
         }
     }
     // 传入带 2px 外边距的 40x40 按钮矩形 (12..52)
-    let wx_out = extract_avatar(&wx_buf, w, h, 12, 12, 40, 40, Kind::WeChat)
+    let wx_out = extract_avatar(&wx_buf, w, h, 12, 12, 40, 40)
         .expect("wechat avatar should extract")
         .circle(80);
     // 检查内切圆边缘（r=37）不含导航栏灰底
@@ -2642,7 +2680,7 @@ fn avatar_circle_extraction_fills_wechat() {
     }
     assert_eq!(nav_leaks, 0, "wechat circular fill leaked nav background");
 
-    assert!(extract_avatar(&wx_buf, w, h, usize::MAX, 0, 40, 40, Kind::WeChat).is_none());
+    assert!(extract_avatar(&wx_buf, w, h, usize::MAX, 0, 40, 40).is_none());
 }
 
 #[test]
@@ -2712,7 +2750,7 @@ fn nonblocking_window_count_reads_titles_accurately() {
             ("微信", Some(0)),
             ("[18] 微信", Some(18)),
             ("WeChat (3)", Some(3)),
-            ("微信（99+）", Some(99)),
+            ("微信（99+）", Some(100)),
             ("微信登录", None),
         ] {
             let t = wide(title);

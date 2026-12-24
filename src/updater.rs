@@ -35,6 +35,26 @@ pub const UPDATE_EVENT: u32 = WM_APP + 21;
 
 const ASSET_NAME: &str = "WeDock.exe";
 const MAX_API_BYTES: usize = 2 * 1024 * 1024;
+const MAX_ASSET_BYTES: u64 = 64 * 1024 * 1024;
+
+fn ensure_size(bytes: u64) -> Result<(), UpdateError> {
+    if bytes > MAX_ASSET_BYTES {
+        return Err(UpdateError::InvalidResponse(
+            "更新文件超过 64 MiB 上限".into(),
+        ));
+    }
+    Ok(())
+}
+
+pub fn required_digest(info: &ReleaseInfo) -> Result<&str, UpdateError> {
+    ensure_size(info.asset_size)?;
+    info.sha256
+        .as_deref()
+        .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        .ok_or_else(|| {
+            UpdateError::InvalidResponse("缺少有效的 SHA-256，请前往发布页手动更新".into())
+        })
+}
 const PROGRESS_STEP_BYTES: u64 = 64 * 1024;
 const PROGRESS_INTERVAL_MS: u64 = 80;
 
@@ -255,6 +275,7 @@ impl ReattachTarget {
 pub struct StartupArgs {
     pub startup: bool,
     pub updated_from: Option<u32>,
+    pub previous_start: Option<u64>,
     pub reattach: Vec<ReattachTarget>,
 }
 
@@ -302,8 +323,13 @@ pub fn parse_startup_args<I: IntoIterator<Item = String>>(args: I) -> StartupArg
             "--startup" => out.startup = true,
             "--updated-from" => {
                 if let Some(val) = iter.next() {
-                    if let Ok(pid) = val.parse::<u32>() {
+                    let (pid, stamp) = match val.split_once(':') {
+                        Some((pid, stamp)) => (pid, stamp.parse::<u64>().ok()),
+                        None => (val.as_str(), None),
+                    };
+                    if let Ok(pid) = pid.parse::<u32>() {
                         out.updated_from = Some(pid);
+                        out.previous_start = stamp;
                     }
                 }
             }
@@ -1045,6 +1071,13 @@ fn validate_release_source(outcome: &CheckOutcome) -> Result<(), UpdateError> {
     Ok(())
 }
 
+pub struct Staged<'a>(pub &'a Path);
+impl Drop for Staged<'_> {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(self.0);
+    }
+}
+
 pub fn download_and_verify<F>(
     info: &ReleaseInfo,
     exe_dir: &Path,
@@ -1054,6 +1087,7 @@ pub fn download_and_verify<F>(
 where
     F: FnMut(u64, u64),
 {
+    required_digest(info)?;
     check_dir_writable(exe_dir)?;
     let staged = exe_dir.join("WeDock.exe.new");
     let _ = fs::remove_file(&staged);
@@ -1076,6 +1110,7 @@ where
     if cancel.load(Ordering::Relaxed) {
         return Err(UpdateError::Cancelled);
     }
+    let expected = required_digest(info)?;
     unsafe {
         let (_session, _connect, req, status) = open_winhttp_request(
             &info.download_url,
@@ -1092,12 +1127,13 @@ where
         let header_len = query_header_string(req.0, WINHTTP_QUERY_CONTENT_LENGTH)
             .and_then(|s| s.parse::<u64>().ok())
             .unwrap_or(0);
+        ensure_size(header_len)?;
         let total = if info.asset_size > 0 {
             info.asset_size
         } else {
             header_len
         };
-        let file = File::create(dest).map_err(|e| UpdateError::Io(e.to_string()))?;
+        let file = File::create_new(dest).map_err(|e| UpdateError::Io(e.to_string()))?;
         let mut writer = BufWriter::with_capacity(64 * 1024, file);
         let mut hasher = Sha256::new()?;
         let mut downloaded = 0u64;
@@ -1117,6 +1153,14 @@ where
             if read == 0 {
                 break;
             }
+            let next = downloaded + u64::from(read);
+            ensure_size(next)?;
+            if total > 0 && next > total {
+                return Err(UpdateError::SizeMismatch {
+                    expected: total,
+                    actual: next,
+                });
+            }
             let chunk = &buf[..read as usize];
             writer
                 .write_all(chunk)
@@ -1132,6 +1176,10 @@ where
             }
         }
         writer.flush().map_err(|e| UpdateError::Io(e.to_string()))?;
+        writer
+            .get_ref()
+            .sync_all()
+            .map_err(|e| UpdateError::Io(e.to_string()))?;
         drop(writer);
         on_progress(downloaded, total.max(downloaded));
 
@@ -1150,13 +1198,11 @@ where
             });
         }
         let actual_hash = hasher.finalize_hex()?;
-        if let Some(expected) = &info.sha256 {
-            if !actual_hash.eq_ignore_ascii_case(expected) {
-                return Err(UpdateError::HashMismatch {
-                    expected: expected.clone(),
-                    actual: actual_hash,
-                });
-            }
+        if !actual_hash.eq_ignore_ascii_case(expected) {
+            return Err(UpdateError::HashMismatch {
+                expected: expected.to_owned(),
+                actual: actual_hash,
+            });
         }
         validate_pe64(dest)?;
         Ok(())
@@ -1209,11 +1255,82 @@ pub fn replace_exe_files(current_exe: &Path, new_exe: &Path) -> Result<PathBuf, 
     Ok(old_exe)
 }
 
-pub fn rollback_exe_files(current_exe: &Path, new_exe: &Path, old_exe: &Path) {
-    unsafe {
-        let _ = move_replace(current_exe, new_exe);
-        let _ = move_replace(old_exe, current_exe);
+pub fn rollback_exe_files(
+    current_exe: &Path,
+    new_exe: &Path,
+    old_exe: &Path,
+) -> Result<(), UpdateError> {
+    // Keep the only runnable copy in place until the backup is known to exist.
+    if !old_exe.is_file() {
+        return Err(UpdateError::ReplaceFailed(
+            "找不到备份，请从发布页手动恢复程序".into(),
+        ));
     }
+    unsafe {
+        move_replace(current_exe, new_exe).map_err(|code| {
+            UpdateError::ReplaceFailed(format!(
+                "无法移开新版 ({code})，请退出后用 {} 恢复原程序",
+                old_exe.display()
+            ))
+        })?;
+        move_replace(old_exe, current_exe).map_err(|code| {
+            UpdateError::ReplaceFailed(format!(
+                "回滚失败 ({code})，请手动将 {} 改回 {}",
+                old_exe.display(),
+                current_exe.display()
+            ))
+        })?;
+    }
+    Ok(())
+}
+
+unsafe fn creation_time(handle: HANDLE) -> Option<u64> {
+    let mut created = FILETIME::default();
+    let mut end = FILETIME::default();
+    let mut kernel = FILETIME::default();
+    let mut user = FILETIME::default();
+    (GetProcessTimes(handle, &mut created, &mut end, &mut kernel, &mut user) != 0)
+        .then_some((u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime))
+}
+
+/// The modal settings dialog may outlive a completed download. Re-read the
+/// installed file and deny writes/deletion until CreateProcess has opened it.
+pub fn verify_installed(path: &Path, info: &ReleaseInfo) -> Result<File, UpdateError> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
+    let expected = required_digest(info)?;
+    let io = |e: std::io::Error| UpdateError::Io(e.to_string());
+    let mut file = OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ)
+        .open(path)
+        .map_err(io)?;
+    let len = file.metadata().map_err(io)?.len();
+    ensure_size(len)?;
+    if info.asset_size != 0 && info.asset_size != len {
+        return Err(UpdateError::SizeMismatch {
+            expected: info.asset_size,
+            actual: len,
+        });
+    }
+    let mut hasher = Sha256::new()?;
+    let mut bytes = [0; 32 * 1024];
+    loop {
+        let n = file.read(&mut bytes).map_err(io)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&bytes[..n])?;
+    }
+    let actual = hasher.finalize_hex()?;
+    if !actual.eq_ignore_ascii_case(expected) {
+        return Err(UpdateError::HashMismatch {
+            expected: expected.to_owned(),
+            actual,
+        });
+    }
+    validate_pe64(path)?;
+    Ok(file)
 }
 
 pub fn launch_updated_exe(
@@ -1222,7 +1339,9 @@ pub fn launch_updated_exe(
     reattach: &[ReattachTarget],
 ) -> Result<(), UpdateError> {
     let exe_str = exe_path.to_string_lossy();
-    let mut cmd = format!("\"{exe_str}\" --updated-from {old_pid}");
+    let stamp = unsafe { creation_time(GetCurrentProcess()) }
+        .ok_or_else(|| UpdateError::ReplaceFailed("无法读取进程启动时间".into()))?;
+    let mut cmd = format!("\"{exe_str}\" --updated-from {old_pid}:{stamp}");
     if !reattach.is_empty() {
         cmd.push_str(" --reattach ");
         cmd.push_str(&format_reattach_arg(reattach));
@@ -1264,16 +1383,29 @@ pub fn launch_updated_exe(
     Ok(())
 }
 
-/// 新版进程最早期调用（在 FindWindowW 单实例检测之前）：等待旧进程退出并清理 .old 残留。
-pub unsafe fn wait_old_process_and_cleanup(old_pid: u32, current_exe: &Path) {
-    if old_pid != 0 && old_pid != GetCurrentProcessId() {
-        let handle = OpenProcess(PROCESS_SYNCHRONIZE, 0, old_pid);
-        if !handle.is_null() {
-            WaitForSingleObject(handle, 15_000);
-            CloseHandle(handle);
-        }
+/// Never wait on an unrelated process if a PID has been reused. Older versions
+/// passed just the PID: only allow a brief handoff in that case.
+pub unsafe fn wait_old_process(old_pid: u32, expected: Option<u64>) {
+    if old_pid == 0 || old_pid == GetCurrentProcessId() {
+        return;
     }
-    cleanup_old_exe_with_retry(current_exe, 10, Duration::from_millis(150));
+    let handle = OpenProcess(
+        PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
+        0,
+        old_pid,
+    );
+    if !handle.is_null() {
+        match expected {
+            Some(stamp) if creation_time(handle) == Some(stamp) => {
+                WaitForSingleObject(handle, 4000);
+            }
+            None => {
+                WaitForSingleObject(handle, 500);
+            }
+            _ => {}
+        }
+        CloseHandle(handle);
+    }
 }
 
 pub fn cleanup_old_exe_with_retry(current_exe: &Path, attempts: usize, interval: Duration) {
@@ -1336,7 +1468,7 @@ pub fn spawn_download(
     cancel: Arc<AtomicBool>,
 ) {
     let host_raw = host as usize;
-    std::thread::spawn(move || {
+    desktop::spawn_worker(move || {
         let progress_tx = tx.clone();
         let result = download_and_verify(&info, &exe_dir, &cancel, move |downloaded, total| {
             let _ = progress_tx.send(WorkerEvent::DownloadProgress { downloaded, total });
@@ -1495,6 +1627,30 @@ mod tests {
     }
 
     #[test]
+    fn missing_digest_rejected_before_network() {
+        let mut info = ReleaseInfo {
+            download_url: String::new(),
+            asset_size: 0,
+            sha256: None,
+            tag: "v1.3.0".into(),
+            html_url: String::new(),
+            version: Default::default(),
+            body: Default::default(),
+        };
+        for digest in [None, Some("no".into()), Some("z".repeat(64))] {
+            info.sha256 = digest;
+            let err = download_to_path(
+                &info,
+                Path::new(""),
+                &AtomicBool::new(false),
+                &mut |_, _| {},
+            )
+            .unwrap_err();
+            assert!(err.to_string().contains("SHA-256"), "{err}");
+        }
+    }
+
+    #[test]
     fn sha256_matches_standard_vectors() {
         assert_eq!(
             sha256_bytes(b"").unwrap(),
@@ -1567,6 +1723,12 @@ mod tests {
         ]);
         assert!(!parsed.startup);
         assert_eq!(parsed.updated_from, Some(777));
+        let stamped =
+            parse_startup_args(["WeDock.exe", "--updated-from", "777:123"].map(String::from));
+        assert_eq!(stamped.updated_from, Some(777));
+        assert_eq!(stamped.previous_start, Some(123));
+        assert!(ensure_size(MAX_ASSET_BYTES).is_ok());
+        assert!(ensure_size(MAX_ASSET_BYTES + 1).is_err());
         assert_eq!(parsed.reattach, targets);
 
         assert!(parsed.reattach[0].matches(1001, 42, 99999));
@@ -1616,6 +1778,11 @@ mod tests {
         assert_eq!(fs::read(&old_file).unwrap(), b"ORIGINAL-V1");
         assert!(!new_file.exists());
 
+        assert!(rollback_exe_files(&cur, &new_file, &new_file).is_err());
+        assert_eq!(fs::read(&cur).unwrap(), b"UPDATED-V2");
+        rollback_exe_files(&cur, &new_file, &old_file).unwrap();
+        assert_eq!(fs::read(&cur).unwrap(), b"ORIGINAL-V1");
+        assert_eq!(fs::read(&new_file).unwrap(), b"UPDATED-V2");
         cleanup_old_exe_with_retry(&cur, 3, Duration::from_millis(10));
         assert!(!old_file.exists());
 
@@ -1771,7 +1938,7 @@ mod tests {
         assert!(!dir.join("WeDock.exe.new").exists());
 
         // 8) 非 PE64 响应即使大小/哈希匹配也必须被拒绝并清理 .new
-        let bogus_hash = sha256_bytes(&vec![b'X'; 128]).unwrap();
+        let bogus_hash = sha256_bytes(&[b'X'; 128]).unwrap();
         let bad_pe = ReleaseInfo {
             download_url: format!("http://127.0.0.1:{port}/download/not-pe.exe"),
             asset_size: 128,
@@ -1879,9 +2046,9 @@ mod tests {
         // 1) latest-up-to-date (302 v1.2.0) -> 1 次
         // 2) latest-prerelease (302 v1.3.0-rc.1) -> 1 次
         // 3) latest-v130 (302 v1.3.0) + api 403 + expanded_assets v1.3.0 + download -> 4 次
-        // 4) latest-v140 (302 v1.4.0) + api 403 + expanded_assets v1.4.0 (无 sha256) + download -> 4 次
+        // 4) latest-v140 (302 v1.4.0) + api 403 + expanded_assets v1.4.0 (无 sha256，拒绝下载) -> 3 次
         let server = std::thread::spawn(move || {
-            for _ in 0..11 {
+            for _ in 0..10 {
                 let Ok((mut stream, _)) = listener.accept() else {
                     break;
                 };
@@ -2101,8 +2268,18 @@ mod tests {
             format!("{origin}/guobingke/WeDock/releases/download/v1.4.0/WeDock.exe")
         );
 
-        let staged_v140 = download_and_verify(&info_v140, &dir, &cancel, |_, _| {}).unwrap();
-        assert_eq!(fs::read(&staged_v140).unwrap(), payload);
+        let guard = verify_installed(&staged, &info_v130).unwrap();
+        assert!(fs::write(&staged, b"not the verified version").is_err());
+        drop(guard);
+        let mut altered = payload.clone();
+        *altered.last_mut().unwrap() ^= 1;
+        fs::write(&staged, altered).unwrap();
+        assert!(matches!(
+            verify_installed(&staged, &info_v130),
+            Err(UpdateError::HashMismatch { .. })
+        ));
+        let err = download_and_verify(&info_v140, &dir, &cancel, |_, _| {}).unwrap_err();
+        assert!(matches!(err, UpdateError::InvalidResponse(_)));
 
         let _ = server.join();
         let _ = fs::remove_dir_all(&dir);

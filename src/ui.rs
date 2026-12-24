@@ -1,5 +1,6 @@
 use super::*;
 use client::{Client, Kind};
+use dialogs::modal::{self, focus_ring, Control, Dialog, Panel, INPUT, REFRESH};
 use std::collections::HashMap;
 use windows::core::{w as ws, Result};
 use windows::Win32::Graphics::{
@@ -8,7 +9,7 @@ use windows::Win32::Graphics::{
     Dxgi::Common::*,
 };
 use windows_sys::Win32::UI::{
-    Controls::{EM_SETLIMITTEXT, WM_MOUSELEAVE},
+    Controls::EM_SETLIMITTEXT,
     Shell::{DefSubclassProc, SetWindowSubclass},
 };
 
@@ -31,10 +32,15 @@ pub const WIN_CLOSE: usize = 118;
 pub const PIN_FIRST: usize = 119;
 pub const DIALOG_REFRESH: u32 = WM_APP + 20;
 
+#[cfg(feature = "desktop-tests")]
 pub const MOVE: u32 = WM_APP + 3;
+#[cfg(feature = "desktop-tests")]
 pub const SELECT: u32 = WM_APP + 4;
+#[cfg(feature = "desktop-tests")]
 pub const QUERY_STATE: u32 = WM_APP + 10;
+#[cfg(feature = "desktop-tests")]
 pub const QUERY_HIT_POINT: u32 = WM_APP + 11;
+#[cfg(feature = "desktop-tests")]
 pub const QUERY_ITEM_CHAR: u32 = WM_APP + 12;
 
 pub unsafe fn reduced_motion() -> bool {
@@ -53,6 +59,9 @@ pub unsafe fn reduced_motion() -> bool {
 }
 
 pub fn validate_note(original: &str, candidate: &str) -> std::result::Result<String, &'static str> {
+    if candidate.chars().any(char::is_control) {
+        return Err("备注不能包含换行或控制字符");
+    }
     let trimmed = candidate.trim();
     let len16 = trimmed.encode_utf16().count();
     // 新备注按 16 个 UTF-16 单元校验；旧的长备注若未被改写则原值保留，不静默截断。
@@ -344,163 +353,122 @@ unsafe fn build_platform_gradients(dc: &ID2D1DCRenderTarget) -> Option<PlatformG
     Some(PlatformGradients { wx_green, wx_white })
 }
 
-struct GdiplusApi {
-    create_from_file: unsafe extern "system" fn(*const u16, *mut *mut std::ffi::c_void) -> i32,
-    create_from_stream:
-        unsafe extern "system" fn(*mut std::ffi::c_void, *mut *mut std::ffi::c_void) -> i32,
-    get_w: unsafe extern "system" fn(*mut std::ffi::c_void, *mut u32) -> i32,
-    get_h: unsafe extern "system" fn(*mut std::ffi::c_void, *mut u32) -> i32,
-    lock_bits: unsafe extern "system" fn(
-        *mut std::ffi::c_void,
-        *const RectI,
-        u32,
-        i32,
-        *mut BitmapData,
-    ) -> i32,
-    unlock_bits: unsafe extern "system" fn(*mut std::ffi::c_void, *mut BitmapData) -> i32,
-    dispose: unsafe extern "system" fn(*mut std::ffi::c_void) -> i32,
-    mem_stream: Option<unsafe extern "system" fn(*const u8, u32) -> *mut std::ffi::c_void>,
-}
+mod images {
+    use super::*;
+    use windows::core::Interface;
+    use windows_sys::Win32::Graphics::GdiPlus as gp;
 
-#[repr(C)]
-struct GdiplusStartupInput {
-    version: u32,
-    debug_cb: usize,
-    suppress_bg: i32,
-    suppress_codecs: i32,
-}
-#[repr(C)]
-struct RectI {
-    x: i32,
-    y: i32,
-    w: i32,
-    h: i32,
-}
-#[repr(C)]
-struct BitmapData {
-    width: u32,
-    height: u32,
-    stride: i32,
-    pixel_format: i32,
-    scan0: *mut u8,
-    reserved: usize,
-}
-
-unsafe fn gdiplus_api() -> Option<&'static GdiplusApi> {
-    use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
-    type FnStartup = unsafe extern "system" fn(
-        *mut usize,
-        *const GdiplusStartupInput,
-        *mut std::ffi::c_void,
-    ) -> i32;
-    static INIT: std::sync::OnceLock<Option<GdiplusApi>> = std::sync::OnceLock::new();
-    INIT.get_or_init(|| {
-        let lib = LoadLibraryW(w!("gdiplus.dll"));
-        if lib.is_null() {
-            return None;
-        }
-        let startup: FnStartup =
-            std::mem::transmute(GetProcAddress(lib, b"GdiplusStartup\0".as_ptr())?);
-        let mut token = 0usize;
-        let input = GdiplusStartupInput {
-            version: 1,
-            debug_cb: 0,
-            suppress_bg: 0,
-            suppress_codecs: 0,
-        };
-        if startup(&mut token, &input, null_mut()) != 0 {
-            return None;
-        }
-        let shlwapi = LoadLibraryW(w!("shlwapi.dll"));
-        let mem_stream = if !shlwapi.is_null() {
-            GetProcAddress(shlwapi, b"SHCreateMemStream\0".as_ptr()).map(|f| std::mem::transmute(f))
-        } else {
-            None
-        };
-        Some(GdiplusApi {
-            create_from_file: std::mem::transmute(GetProcAddress(
-                lib,
-                b"GdipCreateBitmapFromFile\0".as_ptr(),
-            )?),
-            create_from_stream: std::mem::transmute(GetProcAddress(
-                lib,
-                b"GdipCreateBitmapFromStream\0".as_ptr(),
-            )?),
-            get_w: std::mem::transmute(GetProcAddress(lib, b"GdipGetImageWidth\0".as_ptr())?),
-            get_h: std::mem::transmute(GetProcAddress(lib, b"GdipGetImageHeight\0".as_ptr())?),
-            lock_bits: std::mem::transmute(GetProcAddress(lib, b"GdipBitmapLockBits\0".as_ptr())?),
-            unlock_bits: std::mem::transmute(GetProcAddress(
-                lib,
-                b"GdipBitmapUnlockBits\0".as_ptr(),
-            )?),
-            dispose: std::mem::transmute(GetProcAddress(lib, b"GdipDisposeImage\0".as_ptr())?),
-            mem_stream,
+    unsafe fn ready() -> bool {
+        static INIT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *INIT.get_or_init(|| {
+            let input = gp::GdiplusStartupInput {
+                GdiplusVersion: 1,
+                SuppressExternalCodecs: 1,
+                ..Default::default()
+            };
+            let mut token = 0;
+            gp::GdiplusStartup(&mut token, &input, null_mut()) == 0
         })
-    })
-    .as_ref()
-}
+    }
 
-unsafe fn decode_png_premul(png: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
-    let api = gdiplus_api()?;
-    let mem_stream = api.mem_stream?;
-    let stream = mem_stream(png.as_ptr(), png.len() as u32);
-    if stream.is_null() {
-        return None;
-    }
-    let mut img = null_mut();
-    let st = (api.create_from_stream)(stream, &mut img);
-    // 释放 COM IStream (vtable slot 2 = Release)
-    let vtbl = *(stream as *const *const usize);
-    let release: unsafe extern "system" fn(*mut std::ffi::c_void) -> u32 =
-        std::mem::transmute(*vtbl.add(2));
-    release(stream);
-    if st != 0 || img.is_null() {
-        return None;
-    }
-    let (mut sw, mut sh) = (0u32, 0u32);
-    if (api.get_w)(img, &mut sw) != 0 || (api.get_h)(img, &mut sh) != 0 || sw == 0 || sh == 0 {
-        (api.dispose)(img);
-        return None;
-    }
-    let mut data = BitmapData {
-        width: 0,
-        height: 0,
-        stride: 0,
-        pixel_format: 0,
-        scan0: null_mut(),
-        reserved: 0,
-    };
-    let rect = RectI {
-        x: 0,
-        y: 0,
-        w: sw as i32,
-        h: sh as i32,
-    };
-    if (api.lock_bits)(img, &rect, 1, 0x0026_200A, &mut data) != 0 || data.scan0.is_null() {
-        (api.dispose)(img);
-        return None;
-    }
-    let mut out = vec![0u8; (sw * sh * 4) as usize];
-    for y in 0..sh as usize {
-        let row = if data.stride >= 0 {
-            data.scan0.add(y * data.stride as usize)
-        } else {
-            data.scan0.sub(y * (-data.stride) as usize)
-        };
-        for x in 0..sw as usize {
-            let px = row.add(x * 4);
-            let a = *px.add(3) as u32;
-            let dst = (y * sw as usize + x) * 4;
-            out[dst] = ((*px as u32 * a + 127) / 255) as u8;
-            out[dst + 1] = ((*px.add(1) as u32 * a + 127) / 255) as u8;
-            out[dst + 2] = ((*px.add(2) as u32 * a + 127) / 255) as u8;
-            out[dst + 3] = a as u8;
+    struct Image(*mut gp::GpImage);
+    impl Drop for Image {
+        fn drop(&mut self) {
+            unsafe {
+                gp::GdipDisposeImage(self.0);
+            }
         }
     }
-    (api.unlock_bits)(img, &mut data);
-    (api.dispose)(img);
-    Some((sw, sh, out))
+
+    // Draw directly into a bounded premultiplied buffer, never copy the original
+    // into a second full-resolution Rust allocation. Hold the stream through draw.
+    unsafe fn draw(source: Image, size: Option<u32>) -> Option<(u32, u32, Vec<u8>)> {
+        let (mut w, mut h) = (0, 0);
+        if gp::GdipGetImageWidth(source.0, &mut w) != 0
+            || gp::GdipGetImageHeight(source.0, &mut h) != 0
+            || !(1..=8192).contains(&w)
+            || !(1..=8192).contains(&h)
+        {
+            return None;
+        }
+        let (width, height, sw, sh) = match size {
+            Some(d @ 1..=256) => (d, d, w.min(h), w.min(h)),
+            None if w <= 512 && h <= 512 => (w, h, w, h),
+            _ => return None,
+        };
+        let mut pixels = vec![0u8; (width * height * 4) as usize];
+        let mut target = null_mut();
+        const PARGB: i32 = 0x000e_200b;
+        if gp::GdipCreateBitmapFromScan0(
+            width as _,
+            height as _,
+            (width * 4) as _,
+            PARGB,
+            pixels.as_mut_ptr(),
+            &mut target,
+        ) != 0
+            || target.is_null()
+        {
+            return None;
+        }
+        let bitmap = Image(target.cast());
+        let mut graphics = null_mut();
+        if gp::GdipGetImageGraphicsContext(bitmap.0, &mut graphics) != 0 {
+            return None;
+        }
+        gp::GdipSetInterpolationMode(graphics, gp::InterpolationModeHighQualityBicubic);
+        let result = gp::GdipDrawImageRectRectI(
+            graphics,
+            source.0,
+            0,
+            0,
+            width as _,
+            height as _,
+            ((w - sw) / 2) as _,
+            ((h - sh) / 2) as _,
+            sw as _,
+            sh as _,
+            gp::UnitPixel,
+            null(),
+            0,
+            null_mut(),
+        );
+        gp::GdipDeleteGraphics(graphics);
+        drop(bitmap);
+        (result == 0).then_some((width, height, pixels))
+    }
+
+    pub(super) unsafe fn decode_png_premul(png: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+        if !ready() {
+            return None;
+        }
+        let stream = windows_sys::Win32::UI::Shell::SHCreateMemStream(
+            png.as_ptr(),
+            png.len().try_into().ok()?,
+        );
+        if stream.is_null() {
+            return None;
+        }
+        let owner = windows::core::IUnknown::from_raw(stream);
+        let mut img = null_mut();
+        if gp::GdipCreateBitmapFromStream(owner.as_raw(), &mut img) != 0 || img.is_null() {
+            return None;
+        }
+        draw(Image(img.cast()), None)
+    }
+
+    pub(super) unsafe fn local(path: &str, dim: u32) -> Option<Vec<u8>> {
+        if !ready() || path.contains('\0') {
+            return None;
+        }
+        let mut img = null_mut();
+        if gp::GdipCreateBitmapFromFile(wide(path).as_ptr(), &mut img) != 0 || img.is_null() {
+            return None;
+        }
+        draw(Image(img.cast()), Some(dim)).map(|(_, _, pixels)| pixels)
+    }
 }
+use images::decode_png_premul;
 
 unsafe fn cached_app_icon() -> Option<&'static (u32, u32, Vec<u8>)> {
     static ICON: std::sync::OnceLock<Option<(u32, u32, Vec<u8>)>> = std::sync::OnceLock::new();
@@ -562,67 +530,7 @@ fn downsample_premul(src: &[u8], sw: u32, sh: u32, tw: u32, th: u32) -> Vec<u8> 
 // 通过系统自带 gdiplus.dll 动态加载解码本地图片（零外部 crate 依赖，绝不截取客户端画面），
 // 居中裁剪方形缩放为 80×80 并做圆形抗锯齿 alpha 预乘，输出 BGRA 字节供 Direct2D CreateBitmap 使用。
 unsafe fn load_circular_avatar_bgra(path: &str, out_dim: u32) -> Option<Vec<u8>> {
-    let api = gdiplus_api()?;
-    let wpath = wide(path);
-    let mut img = null_mut();
-    if (api.create_from_file)(wpath.as_ptr(), &mut img) != 0 || img.is_null() {
-        return None;
-    }
-    let (mut sw, mut sh) = (0u32, 0u32);
-    if (api.get_w)(img, &mut sw) != 0
-        || (api.get_h)(img, &mut sh) != 0
-        || sw == 0
-        || sh == 0
-        || sw > 8192
-        || sh > 8192
-    {
-        (api.dispose)(img);
-        return None;
-    }
-    let mut data = BitmapData {
-        width: 0,
-        height: 0,
-        stride: 0,
-        pixel_format: 0,
-        scan0: null_mut(),
-        reserved: 0,
-    };
-    let rect = RectI {
-        x: 0,
-        y: 0,
-        w: sw as i32,
-        h: sh as i32,
-    };
-    // PixelFormat32bppARGB = 0x26200A
-    if (api.lock_bits)(img, &rect, 1 /* Read */, 0x0026_200A, &mut data) != 0
-        || data.scan0.is_null()
-    {
-        (api.dispose)(img);
-        return None;
-    }
-    let side = sw.min(sh) as usize;
-    let ox = (sw as usize - side) / 2;
-    let oy = (sh as usize - side) / 2;
-    let mut sq = vec![0u8; side * side * 4];
-    for y in 0..side {
-        let row = if data.stride >= 0 {
-            data.scan0.add((oy + y) * data.stride as usize)
-        } else {
-            data.scan0.sub((oy + y) * (-data.stride) as usize)
-        };
-        for x in 0..side {
-            let px = row.add((ox + x) * 4);
-            let a = *px.add(3) as u32;
-            let dst = (y * side + x) * 4;
-            sq[dst] = ((*px as u32 * a + 127) / 255) as u8;
-            sq[dst + 1] = ((*px.add(1) as u32 * a + 127) / 255) as u8;
-            sq[dst + 2] = ((*px.add(2) as u32 * a + 127) / 255) as u8;
-            sq[dst + 3] = a as u8;
-        }
-    }
-    (api.unlock_bits)(img, &mut data);
-    (api.dispose)(img);
-    let mut out = downsample_premul(&sq, side as u32, side as u32, out_dim, out_dim);
+    let mut out = images::local(path, out_dim)?;
     let d = out_dim as usize;
     let center = out_dim as f32 * 0.5;
     let radius = center - 0.5;
@@ -759,20 +667,21 @@ fn badge_text(note: &str, nickname: Option<&str>, number: usize) -> String {
     }
 }
 
+pub(crate) fn account_status(c: &Client) -> String {
+    let state = if c.embedded.is_some() {
+        "已接入"
+    } else if c.failed.is_some() {
+        "接入失败"
+    } else {
+        "独立窗口"
+    };
+    format!("{} · {state}", c.kind.label())
+}
+
 impl From<&Client> for ItemView {
     fn from(c: &Client) -> Self {
         let badge_text = badge_text(&c.note, c.nickname(), c.number);
-        let status = if c.unread_count() > 0 {
-            format!("{} · {} 条未读", c.kind.label(), c.unread_count())
-        } else if c.unread() {
-            format!("{} · 有未读", c.kind.label())
-        } else if c.embedded.is_some() {
-            format!("{} · 已接入", c.kind.label())
-        } else if c.failed.is_some() {
-            format!("{} · 接入失败", c.kind.label())
-        } else {
-            format!("{} · 独立窗口", c.kind.label())
-        };
+        let count = c.unread_count();
         let tone_idx = c.tone.unwrap_or_else(|| c.number.saturating_sub(1)) % TONES.len();
         Self {
             id: c.id,
@@ -783,12 +692,12 @@ impl From<&Client> for ItemView {
             account_avatar: c.account_avatar.clone(),
             pid: c.pid,
             name: c.name(),
-            status,
+            status: account_status(c),
             badge_text,
             embedded: c.embedded.is_some(),
             failed: c.failed,
-            unread: c.unread(),
-            count: c.unread_count(),
+            unread: count > 0,
+            count,
         }
     }
 }
@@ -799,6 +708,7 @@ pub struct Layout {
     pub w_dip: f32,
     pub h_dip: f32,
     pub side_px: i32,
+    #[cfg(feature = "desktop-tests")]
     pub embed: RECT,
     pub rail: [f32; 4],
     pub rail_radius: f32,
@@ -837,8 +747,7 @@ pub fn dip_to_px_rect(r: [f32; 4], dpi: i32) -> RECT {
 }
 
 pub fn compute_layout(
-    client_w: i32,
-    client_h: i32,
+    (client_w, client_h): (i32, i32),
     dpi: i32,
     collapsed: bool,
     visible_count: usize,
@@ -978,6 +887,7 @@ pub fn compute_layout(
         w_dip,
         h_dip,
         side_px,
+        #[cfg(feature = "desktop-tests")]
         embed: RECT {
             left: side_px,
             top: 0,
@@ -1140,26 +1050,25 @@ pub fn palette(dark: bool) -> Palette {
         let text = unsafe { sys_rgb(COLOR_WINDOWTEXT) };
         let hi = unsafe { sys_rgb(COLOR_HIGHLIGHT) };
         let hi_text = unsafe { sys_rgb(COLOR_HIGHLIGHTTEXT) };
-        let btn = unsafe { sys_rgb(COLOR_BTNFACE) };
-        let gray = unsafe { sys_rgb(COLOR_GRAYTEXT) };
+
         return Palette {
             frame: win,
             rail: win,
             ground: win,
             paper: win,
-            muted: btn,
+            muted: win,
             rail_hover: hi,
-            hover: hi,
+            hover: win,
             ink: text,
-            minor: gray,
+            minor: text,
             rail_icon: text,
             accent: hi,
             on_accent: hi_text,
             indicator: hi,
-            focus: hi,
+            focus: text,
             badge: hi,
             divider: text,
-            danger: hi,
+            danger: text,
             close_hover: hi,
             dark,
             high_contrast: true,
@@ -1272,6 +1181,75 @@ const F_BADGE: usize = 9; // 11.5 粗体 居中
 pub(crate) const F_HEAD: usize = 10; // 18.0 半粗 左对齐
 const F_TINY_C: usize = 11; // 11.0 半粗 居中
 
+type AvatarStamp = (std::time::SystemTime, u64);
+
+struct LocalBitmap {
+    dim: u32,
+    stamp: Option<AvatarStamp>,
+    check_at: Instant,
+    bitmap: Option<ID2D1Bitmap>,
+    pending: Option<std::sync::mpsc::Receiver<AvatarLoad>>,
+}
+
+enum AvatarLoad {
+    Unchanged,
+    Loaded(AvatarStamp, Vec<u8>),
+    Invalid,
+}
+
+fn load_if_changed(path: &str, dim: u32, previous: Option<AvatarStamp>) -> AvatarLoad {
+    let Some(stamp) = std::fs::metadata(path).ok().and_then(|meta| {
+        (meta.is_file() && meta.len() <= 32 * 1024 * 1024)
+            .then(|| (meta.modified().ok(), meta.len()))
+            .and_then(|(t, len)| Some((t?, len)))
+    }) else {
+        return AvatarLoad::Invalid;
+    };
+    if previous == Some(stamp) {
+        return AvatarLoad::Unchanged;
+    }
+    match unsafe { load_circular_avatar_bgra(path, dim) } {
+        Some(data) => AvatarLoad::Loaded(stamp, data),
+        None => AvatarLoad::Invalid,
+    }
+}
+
+impl LocalBitmap {
+    fn refresh(&mut self, host: HWND, path: &str) {
+        if self.pending.is_some() || self.check_at > Instant::now() {
+            return;
+        }
+        self.check_at = Instant::now() + Duration::from_secs(2);
+        type Job = Box<dyn FnOnce() + Send>;
+        static LOADER: std::sync::OnceLock<std::sync::mpsc::SyncSender<Job>> =
+            std::sync::OnceLock::new();
+        let queue = LOADER.get_or_init(|| {
+            let (tx, rx) = std::sync::mpsc::sync_channel::<Job>(32);
+            std::thread::spawn(move || {
+                for job in rx {
+                    job();
+                }
+            });
+            tx
+        });
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (dim, stamp, path, host) = (self.dim, self.stamp, path.to_owned(), host as usize);
+        if queue
+            .try_send(Box::new(move || {
+                let result = load_if_changed(&path, dim, stamp);
+                if tx.send(result).is_ok() {
+                    unsafe {
+                        InvalidateRect(host as HWND, null(), 0);
+                    }
+                }
+            }))
+            .is_ok()
+        {
+            self.pending = Some(rx);
+        }
+    }
+}
+
 pub struct Canvas {
     factory: ID2D1Factory,
     write: IDWriteFactory,
@@ -1279,7 +1257,7 @@ pub struct Canvas {
     brush: ID2D1SolidColorBrush,
     dashed: Option<ID2D1StrokeStyle>,
     fonts: Vec<IDWriteTextFormat>,
-    avatars: HashMap<String, (u32, Option<ID2D1Bitmap>)>,
+    avatars: HashMap<String, LocalBitmap>,
     mem_avatars: HashMap<(usize, u32), (std::sync::Weak<client::Avatar>, ID2D1Bitmap)>,
     scaled_app_icons: std::cell::RefCell<HashMap<u32, ID2D1Bitmap>>,
     vectors: Option<PlatformVectors>,
@@ -1468,43 +1446,73 @@ impl Canvas {
         }
     }
 
-    unsafe fn avatar_bitmap(&mut self, path: &str, dip_size: f32) -> Option<ID2D1Bitmap> {
+    unsafe fn avatar_bitmap(
+        &mut self,
+        host: HWND,
+        path: &str,
+        dip_size: f32,
+    ) -> Option<ID2D1Bitmap> {
         let dpi = self.current_dpi.get().max(96) as f32;
         let dim = ((dip_size * dpi / 96.0).round() as u32).clamp(32, 128);
-        // 同一画布只需要当前 DPI。命中缓存时直接借用路径，不分配新字符串。
-        if let Some((size, entry)) = self.avatars.get(path) {
-            if *size == dim {
-                return entry.clone();
+        if self.avatars.get(path).is_none_or(|v| v.dim != dim) {
+            if self.avatars.len() >= 32 {
+                if let Some(key) = self.avatars.keys().next().cloned() {
+                    self.avatars.remove(&key);
+                }
             }
-        }
-        let bmp = load_circular_avatar_bgra(path, dim).and_then(|bytes| {
-            let props = D2D1_BITMAP_PROPERTIES {
-                pixelFormat: D2D1_PIXEL_FORMAT {
-                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            self.avatars.insert(
+                path.to_owned(),
+                LocalBitmap {
+                    dim,
+                    check_at: Instant::now(),
+                    stamp: None,
+                    bitmap: None,
+                    pending: None,
                 },
-                dpiX: 96.0,
-                dpiY: 96.0,
+            );
+        }
+        let entry = self.avatars.get_mut(path)?;
+        if let Some(rx) = &entry.pending {
+            use std::sync::mpsc::TryRecvError;
+            let loaded = match rx.try_recv() {
+                Ok(result) => result,
+                Err(TryRecvError::Empty) => return entry.bitmap.clone(),
+                Err(TryRecvError::Disconnected) => AvatarLoad::Invalid,
             };
-            self.dc
-                .CreateBitmap(
-                    D2D_SIZE_U {
-                        width: dim,
-                        height: dim,
-                    },
-                    Some(bytes.as_ptr().cast()),
-                    dim * 4,
-                    &props,
-                )
-                .ok()
-        });
-        if self.avatars.len() >= 32 && !self.avatars.contains_key(path) {
-            if let Some(stale) = self.avatars.keys().next().cloned() {
-                self.avatars.remove(&stale);
+            entry.pending = None;
+            match loaded {
+                AvatarLoad::Loaded(stamp, bytes) => {
+                    let props = D2D1_BITMAP_PROPERTIES {
+                        pixelFormat: D2D1_PIXEL_FORMAT {
+                            format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                            alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                        },
+                        dpiX: 96.0,
+                        dpiY: 96.0,
+                    };
+                    entry.bitmap = self
+                        .dc
+                        .CreateBitmap(
+                            D2D_SIZE_U {
+                                width: dim,
+                                height: dim,
+                            },
+                            Some(bytes.as_ptr().cast()),
+                            dim * 4,
+                            &props,
+                        )
+                        .ok();
+                    entry.stamp = entry.bitmap.as_ref().map(|_| stamp);
+                }
+                AvatarLoad::Invalid => {
+                    entry.stamp = None;
+                    entry.bitmap = None;
+                }
+                AvatarLoad::Unchanged => {}
             }
         }
-        self.avatars.insert(path.to_owned(), (dim, bmp.clone()));
-        bmp
+        entry.refresh(host, path);
+        entry.bitmap.clone()
     }
 
     unsafe fn mem_avatar_bitmap(
@@ -1837,6 +1845,21 @@ impl Canvas {
         }
     }
 
+    pub(crate) unsafe fn clip_rows(&self, top: f32, bottom: f32, right: f32) {
+        self.dc.PushAxisAlignedClip(
+            &D2D_RECT_F {
+                left: 0.,
+                top,
+                right,
+                bottom,
+            },
+            D2D1_ANTIALIAS_MODE_ALIASED,
+        );
+    }
+    pub(crate) unsafe fn unclip_rows(&self) {
+        self.dc.PopAxisAlignedClip();
+    }
+
     pub unsafe fn paint_host(&mut self, host: HWND, dc: HDC, v: &HostView, l: &Layout) {
         let r = rect(host);
         let dpi = l.dpi as u32;
@@ -2026,7 +2049,7 @@ impl Canvas {
             self.text_a("我的账号", l.rail_title, F_TITLE, p.ink, ta);
         }
         if v.hover == Hit::Fold || v.pressed == Hit::Fold {
-            self.fill(l.fold_btn, 20.0, p.rail_hover);
+            self.fill(l.fold_btn, 20.0, p.hover);
         }
         self.draw_fold_icon(
             l.fold_btn[0] + l.fold_btn[2] / 2.0,
@@ -2075,6 +2098,8 @@ impl Canvas {
                 .drag
                 .is_some_and(|(id, target)| id != item.id && target == idx);
 
+            let highlight =
+                p.high_contrast && (is_active || is_hover || drop_target) && !v.collapsed;
             if !v.collapsed && (is_active || is_hover || drop_target) {
                 self.fill(row, 0.0, p.rail_hover);
             }
@@ -2129,7 +2154,7 @@ impl Canvas {
                 desktop::BadgeMode::Local => item
                     .avatar_path
                     .as_deref()
-                    .and_then(|path| self.avatar_bitmap(path, tile_base)),
+                    .and_then(|path| self.avatar_bitmap(host, path, tile_base)),
                 desktop::BadgeMode::Initial => None,
             };
             if let Some(bmp) = pic_bmp {
@@ -2152,34 +2177,40 @@ impl Canvas {
                 self.text_a(&item.badge_text, tile, F_AVATAR, 0xFFFFFF, tile_alpha);
             }
 
-            // 独立窗口右上角 ↗ 标记；已接入有未读时右上角红数字角标(高18)或红点(9)
+            // 独立窗口显示 ↗；已接入账号只显示明确的消息数字。
             if !item.embedded {
                 let mark = [tile[0] + tile[2] - 14.0, tile[1] - 5.0, 18.0, 18.0];
                 self.fill(mark, 9.0, p.muted);
                 self.text("↗", mark, F_TINY_C, p.ink);
             } else if item.unread {
-                if item.count > 0 {
-                    let label = if item.count > 99 {
-                        "99+".to_owned()
-                    } else {
-                        item.count.to_string()
-                    };
-                    let bw = if label.len() >= 3 {
-                        28.0
-                    } else if label.len() == 2 {
-                        22.0
-                    } else {
-                        18.0
-                    };
-                    let bx = (tile[0] + tile[2] - bw + 6.0).min(row[0] + row[2] - bw - 2.0);
-                    let by = (tile[1] - 5.0).max(row[1] + 1.0);
-                    self.fill([bx, by, bw, 18.0], 9.0, p.badge);
-                    self.text(&label, [bx, by, bw, 18.0], F_BADGE, 0xFFFFFF);
+                let label = if item.count > 99 {
+                    "99+".to_owned()
                 } else {
-                    let cx = (tile[0] + tile[2] - 1.5).min(row[0] + row[2] - 6.0);
-                    let cy = (tile[1] + 2.5).max(row[1] + 5.5);
-                    self.dot(cx, cy, 4.5, p.badge);
+                    item.count.to_string()
+                };
+                let bw = if label.len() >= 3 {
+                    28.0
+                } else if label.len() == 2 {
+                    22.0
+                } else {
+                    18.0
+                };
+                let bx = (tile[0] + tile[2] - bw + 6.0).min(row[0] + row[2] - bw - 2.0);
+                let by = (tile[1] - 5.0).max(row[1] + 1.0);
+                self.fill([bx, by, bw, 18.0], 9.0, p.badge);
+                if p.high_contrast {
+                    self.stroke([bx, by, bw, 18.0], 9., 1.5, p.on_accent);
                 }
+                self.text(
+                    &label,
+                    [bx, by, bw, 18.0],
+                    F_BADGE,
+                    if p.high_contrast {
+                        p.on_accent
+                    } else {
+                        0xFFFFFF
+                    },
+                );
             }
 
             if !v.collapsed {
@@ -2189,14 +2220,16 @@ impl Canvas {
                     &item.name,
                     [tx, row[1] + 9.0, tw, 22.0],
                     if is_active { F_ACC_BOLD } else { F_ACC },
-                    p.ink,
+                    if highlight { p.on_accent } else { p.ink },
                     ta,
                 );
                 self.text_a(
                     &item.status,
                     [tx, row[1] + 32.0, tw, 18.0],
                     F_SUB,
-                    if item.failed.is_some() || item.unread {
+                    if highlight {
+                        p.on_accent
+                    } else if item.failed.is_some() {
                         p.danger
                     } else {
                         p.minor
@@ -2210,14 +2243,14 @@ impl Canvas {
                     [row[0] + 3.0, row[1] + 2.0, row[2] - 6.0, row[3] - 4.0],
                     14.0,
                     2.0,
-                    p.focus,
+                    if highlight { p.on_accent } else { p.focus },
                 );
             }
         }
 
         if let Some(btn) = l.no_unread_btn {
             if v.hover == Hit::NoUnreadReset {
-                self.fill(btn, 14.0, p.rail_hover);
+                self.fill(btn, 14.0, p.hover);
             }
             self.text("✓ 无未读", btn, F_SUB_C, p.rail_icon);
             if v.keyboard_focus && v.focus == Hit::NoUnreadReset {
@@ -2231,7 +2264,7 @@ impl Canvas {
             && add_r[1] <= l.account_clip[1] + l.account_clip[3]
         {
             if !v.collapsed && v.hover == Hit::Add {
-                self.fill(add_r, 0.0, p.rail_hover);
+                self.fill(add_r, 0.0, p.hover);
             }
             let cx = if v.collapsed {
                 add_r[0] + add_r[2] / 2.0
@@ -2240,7 +2273,7 @@ impl Canvas {
             };
             let cy = add_r[1] + add_r[3] / 2.0;
             if v.collapsed && v.hover == Hit::Add {
-                self.fill([cx - 20.0, cy - 20.0, 40.0, 40.0], 20.0, p.rail_hover);
+                self.fill([cx - 20.0, cy - 20.0, 40.0, 40.0], 20.0, p.hover);
             }
             self.brush.SetColor(&color_a(p.rail_icon, 0.5));
             let mut center = D2D1_ELLIPSE::default().point;
@@ -2310,7 +2343,13 @@ impl Canvas {
                     p.indicator,
                 );
             }
-            let icon_rgb = if active_on { p.indicator } else { p.rail_icon };
+            let icon_rgb = if p.high_contrast && (hovered || active_on) {
+                p.on_accent
+            } else if active_on {
+                p.indicator
+            } else {
+                p.rail_icon
+            };
             let icx = if v.collapsed {
                 btn[0] + btn[2] / 2.0
             } else {
@@ -2330,7 +2369,7 @@ impl Canvas {
                     label,
                     [btn[0] + 49.0, btn[1], btn[2] - 58.0, btn[3]],
                     F_MENU,
-                    if active_on { p.indicator } else { p.ink },
+                    icon_rgb,
                     ta,
                 );
             }
@@ -2435,8 +2474,20 @@ impl Canvas {
                 }
             }
             PopoverIcon::ThemeDark => {
-                self.stroke([cx - 5.5, cy - 5.5, 11.0, 11.0], 5.5, 1.5, rgb);
-                self.line(cx - 1.0, cy - 5.0, cx + 3.5, cy + 3.5, 1.3, rgb);
+                // Arc with its upper-right quadrant cut away (crescent).
+                for i in 0..24 {
+                    let y = -6. + (i as f32 + 0.5) * 0.5;
+                    let edge = (36. - y * y).sqrt();
+                    let cut = 36. - (y + 2.5) * (y + 2.5);
+                    let x = if cut > 0. {
+                        (3. - cut.sqrt()).min(edge)
+                    } else {
+                        edge
+                    };
+                    if x > -edge {
+                        self.fill([cx - edge, cy + y, x + edge, 0.65], 0., rgb);
+                    }
+                }
             }
             PopoverIcon::Exit => {
                 self.line(cx - 5.0, cy - 5.0, cx + 5.0, cy + 5.0, 1.6, rgb);
@@ -2481,6 +2532,8 @@ impl PopoverRow {
 }
 
 struct PopoverState {
+    title: String,
+    width: f32,
     rows: Vec<PopoverRow>,
     dark: bool,
     hover: Option<usize>,
@@ -2501,7 +2554,7 @@ fn popover_hit(rows: &[PopoverRow], dip_y: f32) -> Option<usize> {
     None
 }
 
-unsafe fn paint_popover(w: HWND, dc: HDC, st: &mut PopoverState) {
+unsafe fn paint_popover(w: HWND, dc: HDC, st: &mut PopoverState, focus: i32) {
     let r = rect(w);
     let dpi = GetDpiForWindow(w).max(96);
     if !st.canvas.begin(dc, r, dpi) {
@@ -2556,10 +2609,19 @@ unsafe fn paint_popover(w: HWND, dc: HDC, st: &mut PopoverState) {
             } => {
                 let hovered = st.hover == Some(i);
                 if hovered {
-                    st.canvas
-                        .fill([6.0, y + 1.0, cw - 12.0, h - 2.0], 10.0, p.hover);
+                    st.canvas.fill(
+                        [6.0, y + 1.0, cw - 12.0, h - 2.0],
+                        10.0,
+                        if p.high_contrast {
+                            p.rail_hover
+                        } else {
+                            p.hover
+                        },
+                    );
                 }
-                let text_rgb = if *danger {
+                let text_rgb = if hovered && p.high_contrast {
+                    p.on_accent
+                } else if *danger {
                     p.danger
                 } else if *checked {
                     p.accent
@@ -2602,109 +2664,64 @@ unsafe fn paint_popover(w: HWND, dc: HDC, st: &mut PopoverState) {
         }
         y += h;
     }
+    focus_ring(st, &st.canvas, focus, p);
     st.canvas.finish(w);
 }
 
-unsafe extern "system" fn popover_proc(w: HWND, m: u32, wp: usize, lp: isize) -> isize {
-    let ptr = GetWindowLongPtrW(w, GWLP_USERDATA) as *mut PopoverState;
-    if ptr.is_null() {
-        return DefWindowProcW(w, m, wp, lp);
+impl Panel for PopoverState {
+    const MENU: bool = true;
+    fn title(&self) -> String {
+        self.title.clone()
     }
-    let st = &mut *ptr;
-    match m {
-        WM_ERASEBKGND => return 1,
-        WM_PAINT => {
-            let mut ps = PAINTSTRUCT::default();
-            let dc = BeginPaint(w, &mut ps);
-            paint_popover(w, dc, st);
-            EndPaint(w, &ps);
-            return 0;
-        }
-        WM_PRINTCLIENT => {
-            paint_popover(w, wp as HDC, st);
-            return 0;
-        }
-        WM_MOUSEMOVE => {
-            let mut ev = TRACKMOUSEEVENT {
-                cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
-                dwFlags: TME_LEAVE,
-                hwndTrack: w,
-                dwHoverTime: 0,
-            };
-            TrackMouseEvent(&mut ev);
-            let dpi = GetDpiForWindow(w).max(96) as f32;
-            let py = ((lp >> 16) as i16 as f32) * 96.0 / dpi;
-            let hit = popover_hit(&st.rows, py);
-            if st.hover != hit {
-                st.hover = hit;
-                InvalidateRect(w, null(), 0);
+    fn controls(&self) -> Vec<Control> {
+        let mut y = 6.;
+        let mut controls = Vec::new();
+        for (i, row) in self.rows.iter().enumerate() {
+            let h = row.height();
+            if let PopoverRow::Action {
+                label,
+                checked,
+                toggle,
+                ..
+            } = row
+            {
+                let state = match toggle {
+                    Some(true) => "，开",
+                    Some(false) => "，关",
+                    None if *checked => "，已选中",
+                    _ => "",
+                };
+                controls.push(Control::new(
+                    i as i32 + 100,
+                    [6., y + 1., self.width - 12., h - 2.],
+                    format!("{label}{state}"),
+                ));
             }
-            return 0;
+            y += h;
         }
-        WM_MOUSELEAVE => {
-            if st.hover.take().is_some() {
-                InvalidateRect(w, null(), 0);
-            }
-            return 0;
-        }
-        WM_LBUTTONUP => {
-            let dpi = GetDpiForWindow(w).max(96) as f32;
-            let py = ((lp >> 16) as i16 as f32) * 96.0 / dpi;
-            if let Some(idx) = popover_hit(&st.rows, py) {
-                st.result = st.rows[idx].action_id();
-            }
-            st.done = true;
-            PostMessageW(w, WM_NULL, 0, 0);
-            return 0;
-        }
-        WM_KEYDOWN => {
-            let key = wp as u16;
-            if key == VK_ESCAPE {
-                st.done = true;
-                PostMessageW(w, WM_NULL, 0, 0);
-                return 0;
-            }
-            if key == VK_RETURN || key == VK_SPACE {
-                if let Some(idx) = st.hover {
-                    st.result = st.rows[idx].action_id();
-                    st.done = true;
-                    PostMessageW(w, WM_NULL, 0, 0);
-                }
-                return 0;
-            }
-            if key == VK_UP || key == VK_DOWN {
-                let actions: Vec<usize> = st
-                    .rows
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(i, r)| r.action_id().map(|_| i))
-                    .collect();
-                if !actions.is_empty() {
-                    let next = match st.hover.and_then(|h| actions.iter().position(|&a| a == h)) {
-                        Some(pos) if key == VK_DOWN => actions[(pos + 1) % actions.len()],
-                        Some(pos) => actions[(pos + actions.len() - 1) % actions.len()],
-                        None if key == VK_DOWN => actions[0],
-                        None => *actions.last().unwrap(),
-                    };
-                    st.hover = Some(next);
-                    InvalidateRect(w, null(), 0);
-                }
-                return 0;
-            }
-        }
-        WM_ACTIVATE if wp as u16 == WA_INACTIVE as u16 => {
-            st.done = true;
-            PostMessageW(w, WM_NULL, 0, 0);
-            return 0;
-        }
-        WM_CLOSE => {
-            st.done = true;
-            PostMessageW(w, WM_NULL, 0, 0);
-            return 0;
-        }
-        _ => (),
+        controls
     }
-    DefWindowProcW(w, m, wp, lp)
+    fn hit(&self, x: f32, y: f32) -> i32 {
+        if x < 0. || x >= self.width {
+            return 0;
+        }
+        popover_hit(&self.rows, y).map_or(0, |i| i as i32 + 100)
+    }
+    unsafe fn paint(&mut self, w: HWND, dc: HDC, hover: i32, focus: i32) {
+        self.hover = usize::try_from(if hover >= 100 { hover } else { focus } - 100).ok();
+        paint_popover(w, dc, self, focus);
+    }
+    unsafe fn activate(body: &RefCell<Self>, w: HWND, code: i32) {
+        if code == REFRESH {
+            return;
+        }
+        let mut st = body.borrow_mut();
+        st.result = usize::try_from(code - 100)
+            .ok()
+            .and_then(|i| st.rows.get(i)?.action_id());
+        st.done = true;
+        PostMessageW(w, WM_NULL, 0, 0);
+    }
 }
 
 pub unsafe fn clamp_to_monitor(x: i32, y: i32, w: i32, h: i32, pt: POINT) -> (i32, i32) {
@@ -2745,7 +2762,7 @@ pub unsafe fn show_popover_sized(
     let cls = w!("WeDock.Popover");
     let wc = WNDCLASSW {
         hInstance: module,
-        lpfnWndProc: Some(popover_proc),
+        lpfnWndProc: Some(Dialog::<PopoverState>::proc),
         lpszClassName: cls,
         hCursor: LoadCursorW(null_mut(), IDC_ARROW),
         ..Default::default()
@@ -2754,21 +2771,19 @@ pub unsafe fn show_popover_sized(
     let dpi = GetDpiForWindow(host).max(96) as i32;
     let mut actual_dip_w = dip_width as f32;
     for row in &rows {
-        match row {
-            PopoverRow::Action {
-                label,
-                icon,
-                toggle,
-                ..
-            } => {
-                let extra = if *icon != PopoverIcon::None {
-                    56.0
-                } else {
-                    30.0
-                } + if toggle.is_some() { 48.0 } else { 0.0 };
-                actual_dip_w = actual_dip_w.max(canvas.measure_text(label, F_MENU) + extra);
-            }
-            _ => {}
+        if let PopoverRow::Action {
+            label,
+            icon,
+            toggle,
+            ..
+        } = row
+        {
+            let extra = if *icon != PopoverIcon::None {
+                56.0
+            } else {
+                30.0
+            } + if toggle.is_some() { 48.0 } else { 0.0 };
+            actual_dip_w = actual_dip_w.max(canvas.measure_text(label, F_MENU) + extra);
         }
     }
     let total_dip_h: f32 = 12.0 + rows.iter().map(PopoverRow::height).sum::<f32>();
@@ -2801,14 +2816,16 @@ pub unsafe fn show_popover_sized(
         (pt.x, pt.y - ph, pt)
     };
     let (x, y) = clamp_to_monitor(raw_x, raw_y, pw, ph, ref_pt);
-    let mut state = PopoverState {
+    let state = Dialog::new(PopoverState {
+        title: title.to_string(),
+        width: actual_dip_w,
         rows,
         dark,
         hover: None,
         result: None,
         done: false,
         canvas,
-    };
+    });
     let pop = CreateWindowExW(
         WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
         cls,
@@ -2826,17 +2843,13 @@ pub unsafe fn show_popover_sized(
     if pop.is_null() {
         return None;
     }
-    SetWindowLongPtrW(
-        pop,
-        GWLP_USERDATA,
-        (&mut state as *mut PopoverState) as isize,
-    );
+    state.bind(pop);
     apply_rounded_window(pop, dark, palette(dark));
     ShowWindow(pop, SW_SHOW);
     SetForegroundWindow(pop);
     SetFocus(pop);
     let mut msg = MSG::default();
-    while !state.done && IsWindow(pop) != 0 && crate::modal_message(&mut msg) {
+    while state.running(|s| s.done) && IsWindow(pop) != 0 && crate::modal_message(&mut msg) {
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
@@ -2844,7 +2857,7 @@ pub unsafe fn show_popover_sized(
         SetWindowLongPtrW(pop, GWLP_USERDATA, 0);
         DestroyWindow(pop);
     }
-    state.result
+    state.body.into_inner().result
 }
 
 pub unsafe fn show_popover(
@@ -2858,6 +2871,23 @@ pub unsafe fn show_popover(
 }
 
 // 无焦点身份提示卡（收起态悬停或键盘聚焦账号时在右侧显示完整名称与状态，绝不夺焦点）。
+// Hold a strong reference across nested Win32 calls, including a possible NCDESTROY.
+unsafe fn overlay_state<T>(w: HWND) -> Option<std::rc::Rc<RefCell<T>>> {
+    let raw = GetWindowLongPtrW(w, GWLP_USERDATA) as *const RefCell<T>;
+    if raw.is_null() {
+        return None;
+    }
+    std::rc::Rc::increment_strong_count(raw);
+    Some(std::rc::Rc::from_raw(raw))
+}
+
+unsafe fn remove_overlay<T>(w: HWND) {
+    let raw = SetWindowLongPtrW(w, GWLP_USERDATA, 0) as *const RefCell<T>;
+    if !raw.is_null() {
+        drop(std::rc::Rc::from_raw(raw));
+    }
+}
+
 struct HoverCardData {
     dark: bool,
     title: String,
@@ -2898,28 +2928,33 @@ unsafe fn paint_hover_card(w: HWND, dc: HDC, st: &mut HoverCardData) {
 }
 
 unsafe extern "system" fn hover_card_proc(w: HWND, m: u32, wp: usize, lp: isize) -> isize {
-    let ptr = GetWindowLongPtrW(w, GWLP_USERDATA) as *mut HoverCardData;
-    if ptr.is_null() {
+    let Some(cell) = overlay_state::<HoverCardData>(w) else {
         return DefWindowProcW(w, m, wp, lp);
+    };
+    if m == WM_DPICHANGED {
+        modal::dpi_changed(w, lp);
+        return 0;
     }
-    let st = &mut *ptr;
     match m {
         WM_ERASEBKGND => return 1,
         WM_NCHITTEST => return HTTRANSPARENT as isize,
         WM_PAINT => {
             let mut ps = PAINTSTRUCT::default();
             let dc = BeginPaint(w, &mut ps);
-            paint_hover_card(w, dc, st);
+            if let Ok(mut data) = cell.try_borrow_mut() {
+                paint_hover_card(w, dc, &mut data);
+            }
             EndPaint(w, &ps);
             return 0;
         }
         WM_PRINTCLIENT => {
-            paint_hover_card(w, wp as HDC, st);
+            if let Ok(mut data) = cell.try_borrow_mut() {
+                paint_hover_card(w, wp as HDC, &mut data);
+            }
             return 0;
         }
         WM_NCDESTROY => {
-            SetWindowLongPtrW(w, GWLP_USERDATA, 0);
-            drop(Box::from_raw(ptr));
+            remove_overlay::<HoverCardData>(w);
             return 0;
         }
         _ => {}
@@ -2960,7 +2995,7 @@ impl HoverCard {
                 ..Default::default()
             };
             RegisterClassW(&wc);
-            let data = Box::into_raw(Box::new(HoverCardData {
+            let data = std::rc::Rc::new(RefCell::new(HoverCardData {
                 dark,
                 title: title.to_owned(),
                 subtitle: subtitle.to_owned(),
@@ -2981,22 +3016,20 @@ impl HoverCard {
                 null(),
             );
             if w.is_null() {
-                drop(Box::from_raw(data));
                 return;
             }
-            SetWindowLongPtrW(w, GWLP_USERDATA, data as isize);
+            SetWindowLongPtrW(w, GWLP_USERDATA, std::rc::Rc::into_raw(data) as isize);
             apply_rounded_window(w, dark, palette(dark));
             self.hwnd = w;
         }
-        let ptr = GetWindowLongPtrW(self.hwnd, GWLP_USERDATA) as *mut HoverCardData;
-        if ptr.is_null() {
+        let Some(cell) = overlay_state::<HoverCardData>(self.hwnd) else {
             return;
-        }
-        let st = &mut *ptr;
-        if st.dark != dark {
-            st.dark = dark;
-            apply_rounded_window(self.hwnd, dark, palette(dark));
-        }
+        };
+        let Ok(mut st) = cell.try_borrow_mut() else {
+            return;
+        };
+        let theme_changed = st.dark != dark;
+        st.dark = dark;
         let same = self.shown_key == Some((account_id, dark))
             && st.title == title
             && st.subtitle == subtitle
@@ -3009,6 +3042,10 @@ impl HoverCard {
         let dpi = GetDpiForWindow(host).max(96) as i32;
         let tw = st.canvas.measure_text(title, F_ACC);
         let sw = st.canvas.measure_text(subtitle, F_SUB);
+        drop(st);
+        if theme_changed {
+            apply_rounded_window(self.hwnd, dark, palette(dark));
+        }
         let dip_w = (tw.max(sw) + 32.0).clamp(132.0, 260.0);
         let pw = scale(dip_w.ceil() as i32, dpi);
         let ph = scale(62, dpi);
@@ -3084,16 +3121,18 @@ unsafe fn paint_toast(w: HWND, dc: HDC, st: &mut ToastData) {
 }
 
 unsafe extern "system" fn toast_proc(w: HWND, m: u32, wp: usize, lp: isize) -> isize {
-    let ptr = GetWindowLongPtrW(w, GWLP_USERDATA) as *mut ToastData;
-    if ptr.is_null() {
+    let Some(cell) = overlay_state::<ToastData>(w) else {
         return DefWindowProcW(w, m, wp, lp);
+    };
+    if m == WM_DPICHANGED {
+        modal::dpi_changed(w, lp);
+        return 0;
     }
-    let st = &mut *ptr;
     match m {
         WM_ERASEBKGND => return 1,
         WM_NCHITTEST => return HTTRANSPARENT as isize,
         WM_WINDOWPOSCHANGING => {
-            if !st.shown {
+            if cell.try_borrow().is_ok_and(|st| !st.shown) {
                 let pos = &mut *(lp as *mut WINDOWPOS);
                 pos.flags = (pos.flags & !SWP_SHOWWINDOW) | SWP_HIDEWINDOW;
             }
@@ -3102,17 +3141,20 @@ unsafe extern "system" fn toast_proc(w: HWND, m: u32, wp: usize, lp: isize) -> i
         WM_PAINT => {
             let mut ps = PAINTSTRUCT::default();
             let dc = BeginPaint(w, &mut ps);
-            paint_toast(w, dc, st);
+            if let Ok(mut data) = cell.try_borrow_mut() {
+                paint_toast(w, dc, &mut data);
+            }
             EndPaint(w, &ps);
             return 0;
         }
         WM_PRINTCLIENT => {
-            paint_toast(w, wp as HDC, st);
+            if let Ok(mut data) = cell.try_borrow_mut() {
+                paint_toast(w, wp as HDC, &mut data);
+            }
             return 0;
         }
         WM_NCDESTROY => {
-            SetWindowLongPtrW(w, GWLP_USERDATA, 0);
-            drop(Box::from_raw(ptr));
+            remove_overlay::<ToastData>(w);
             return 0;
         }
         _ => {}
@@ -3144,7 +3186,7 @@ impl ToastWindow {
                 ..Default::default()
             };
             RegisterClassW(&wc);
-            let data = Box::into_raw(Box::new(ToastData {
+            let data = std::rc::Rc::new(RefCell::new(ToastData {
                 dark,
                 shown: true,
                 text: text.to_owned(),
@@ -3165,31 +3207,41 @@ impl ToastWindow {
                 null(),
             );
             if w.is_null() {
-                drop(Box::from_raw(data));
                 return;
             }
-            SetWindowLongPtrW(w, GWLP_USERDATA, data as isize);
+            SetWindowLongPtrW(w, GWLP_USERDATA, std::rc::Rc::into_raw(data) as isize);
             apply_rounded_window(w, dark, palette(dark));
             self.hwnd = w;
         }
-        let ptr = GetWindowLongPtrW(self.hwnd, GWLP_USERDATA) as *mut ToastData;
-        if ptr.is_null() {
+        let Some(cell) = overlay_state::<ToastData>(self.hwnd) else {
             return;
-        }
-        let st = &mut *ptr;
+        };
+        let Ok(mut st) = cell.try_borrow_mut() else {
+            return;
+        };
         st.dark = dark;
         st.shown = true;
         st.text = text.to_owned();
+        let tw = (st.canvas.measure_text(text, F_BTN) + 40.0).clamp(160.0, 520.0);
+        drop(st);
         apply_rounded_window(self.hwnd, dark, palette(dark));
         let dpi = GetDpiForWindow(host).max(96) as i32;
-        let tw = (st.canvas.measure_text(text, F_BTN) + 40.0).clamp(160.0, 520.0);
         let pw = scale(tw.ceil() as i32, dpi);
         let ph = scale(40, dpi);
         let mut hr = RECT::default();
         GetWindowRect(host, &mut hr);
         let raw_x = (hr.left + hr.right - pw) / 2;
         let raw_y = hr.bottom - ph - scale(28, dpi);
-        let (x, y) = clamp_to_monitor(raw_x, raw_y, pw, ph, POINT { x: raw_x, y: raw_y });
+        let (x, y) = clamp_to_monitor(
+            raw_x,
+            raw_y,
+            pw,
+            ph,
+            POINT {
+                x: (hr.left + hr.right) / 2,
+                y: (hr.top + hr.bottom) / 2,
+            },
+        );
         SetWindowPos(
             self.hwnd,
             HWND_TOPMOST,
@@ -3212,9 +3264,10 @@ impl ToastWindow {
             self.hwnd = null_mut();
             return;
         }
-        let ptr = GetWindowLongPtrW(self.hwnd, GWLP_USERDATA) as *mut ToastData;
-        if !ptr.is_null() {
-            (*ptr).shown = false;
+        if let Some(cell) = overlay_state::<ToastData>(self.hwnd) {
+            if let Ok(mut st) = cell.try_borrow_mut() {
+                st.shown = false;
+            }
         }
         if IsWindowVisible(self.hwnd) != 0 {
             ShowWindow(self.hwnd, SW_HIDE);
@@ -3318,7 +3371,7 @@ fn edit_hit(dx: f32, dy: f32) -> i32 {
     0
 }
 
-unsafe fn paint_edit(w: HWND, dc: HDC, st: &mut EditState) {
+unsafe fn paint_edit(w: HWND, dc: HDC, st: &mut EditState, focus: i32) {
     let r = rect(w);
     let dpi = GetDpiForWindow(w).max(96);
     if !st.canvas.begin(dc, r, dpi) {
@@ -3447,7 +3500,7 @@ unsafe fn paint_edit(w: HWND, dc: HDC, st: &mut EditState) {
         st.canvas.fill([24.0, 314.0, 108.0, 38.0], 19.0, p.hover);
     }
     st.canvas
-        .text("恢复微信资料", [24.0, 314.0, 108.0, 38.0], F_BTN, p.accent);
+        .text("恢复默认", [24.0, 314.0, 108.0, 38.0], F_BTN, p.accent);
     st.canvas.fill(
         [194.0, 314.0, 84.0, 38.0],
         19.0,
@@ -3462,6 +3515,7 @@ unsafe fn paint_edit(w: HWND, dc: HDC, st: &mut EditState) {
     );
     st.canvas
         .text("保存", [288.0, 314.0, 88.0, 38.0], F_BTN, p.on_accent);
+    focus_ring(st, &st.canvas, focus, p);
     st.canvas.finish(w);
 }
 
@@ -3474,10 +3528,12 @@ unsafe fn reset_to_wechat(w: HWND, st: &mut EditState) {
     PostMessageW(w, WM_NULL, 0, 0);
 }
 
-unsafe fn commit_edit(w: HWND, st: &mut EditState) {
+unsafe fn commit_edit(w: HWND, body: &RefCell<EditState>) {
+    let edit = body.borrow().edit;
     let mut buf = [0u16; 129];
-    let n = GetWindowTextW(st.edit, buf.as_mut_ptr(), 129);
+    let n = GetWindowTextW(edit, buf.as_mut_ptr(), 129);
     let raw = String::from_utf16_lossy(&buf[..n.max(0) as usize]);
+    let mut st = body.borrow_mut();
     match validate_note(&st.original_note, &raw) {
         Ok(valid) => {
             st.value = valid;
@@ -3488,10 +3544,148 @@ unsafe fn commit_edit(w: HWND, st: &mut EditState) {
         }
         Err(msg) => {
             st.error = Some(msg);
-            SetFocus(st.edit);
+            drop(st);
+            SetFocus(edit);
             InvalidateRect(w, null(), 0);
         }
     }
+}
+
+impl Panel for EditState {
+    const CAPTION: f32 = 58.;
+    const DEFAULT: i32 = INPUT;
+    fn title(&self) -> String {
+        format!("修改备注，{}", self.error.unwrap_or("留空显示账号编号"))
+    }
+    fn controls(&self) -> Vec<Control> {
+        let mut controls = vec![
+            Control::new(INPUT, [24., 88., 352., 44.], "账号备注"),
+            Control::new(5, [24., 180., 98., 28.], "使用头像"),
+            Control::new(6, [132., 180., 98., 28.], "备注首字"),
+            Control::new(8, [240., 180., 120., 28.], "本地头像"),
+        ];
+        for (i, label) in ["绿色", "蓝色", "棕色", "紫色", "红色", "灰色"]
+            .into_iter()
+            .enumerate()
+        {
+            controls.push(Control::new(
+                10 + i as i32,
+                [23. + 36. * i as f32, 222., 28., 28.],
+                label,
+            ));
+        }
+        controls.extend([
+            Control::new(7, [246., 220., 130., 32.], "选择本地头像"),
+            Control::new(4, [24., 314., 108., 38.], "恢复默认"),
+            Control::new(2, [194., 314., 84., 38.], "取消"),
+            Control::new(3, [288., 314., 88., 38.], "保存"),
+            Control::new(1, [352., 18., 32., 32.], "关闭"),
+        ]);
+        controls
+    }
+    fn hit(&self, x: f32, y: f32) -> i32 {
+        edit_hit(x, y)
+    }
+    fn command(&self, code: u16) -> i32 {
+        match i32::from(code) {
+            IDOK => 3,
+            IDCANCEL => 2,
+            104 => 4,
+            _ => 0,
+        }
+    }
+    unsafe fn paint(&mut self, w: HWND, dc: HDC, hover: i32, focus: i32) {
+        self.hover = hover;
+        paint_edit(w, dc, self, focus);
+    }
+    unsafe fn extra(body: &RefCell<Self>, _: HWND, m: u32, wp: usize, _: isize) -> Option<isize> {
+        if m != WM_CTLCOLOREDIT {
+            return None;
+        }
+        let st = body.try_borrow().ok()?;
+        let (dark, brush) = (st.dark, st.input_brush);
+        drop(st);
+        let p = palette(dark);
+        SetTextColor(wp as HDC, colorref(p.ink));
+        SetBkColor(wp as HDC, colorref(p.muted));
+        Some(brush as isize)
+    }
+    unsafe fn dpi(body: &RefCell<Self>, dpi: i32) {
+        let px = |n| scale(n, dpi);
+        let edit = body.borrow().edit;
+        let font = edit_font(dpi);
+        if !font.is_null() {
+            let old = std::mem::replace(&mut body.borrow_mut().font, font);
+            SendMessageW(edit, WM_SETFONT, font as usize, 1);
+            if !old.is_null() {
+                DeleteObject(old as _);
+            }
+        }
+        SetWindowPos(
+            edit,
+            null_mut(),
+            px(36),
+            px(99),
+            px(328),
+            px(22),
+            SWP_NOACTIVATE | SWP_NOZORDER,
+        );
+    }
+    unsafe fn activate(body: &RefCell<Self>, w: HWND, code: i32) {
+        match code {
+            1 | 2 => {
+                body.borrow_mut().done = true;
+                PostMessageW(w, WM_NULL, 0, 0);
+            }
+            3 => commit_edit(w, body),
+            4 => reset_to_wechat(w, &mut body.borrow_mut()),
+            5 => body.borrow_mut().mode = desktop::BadgeMode::Account,
+            6 => body.borrow_mut().mode = desktop::BadgeMode::Initial,
+            8 if body.borrow().avatar_path.is_some() => {
+                body.borrow_mut().mode = desktop::BadgeMode::Local
+            }
+            7 | 8 => {
+                // The OS picker pumps messages: no outstanding borrows until it returns.
+                let Some(path) = desktop::pick_avatar_file(w) else {
+                    return;
+                };
+                let valid = matches!(load_if_changed(&path, 48, None), AvatarLoad::Loaded(..));
+                let mut st = body.borrow_mut();
+                if !valid {
+                    st.error = Some("无效头像：请用 ≤32 MiB、最长边 ≤8192 像素的图片");
+                    return;
+                }
+                st.error = None;
+                st.avatar_path = Some(path);
+                st.mode = desktop::BadgeMode::Local;
+            }
+            10..=15 => {
+                let mut st = body.borrow_mut();
+                st.tone = (code - 10) as usize;
+                st.mode = desktop::BadgeMode::Initial;
+            }
+            _ => (),
+        }
+    }
+}
+
+unsafe fn edit_font(dpi: i32) -> HFONT {
+    CreateFontW(
+        -scale(15, dpi),
+        0,
+        0,
+        0,
+        400,
+        0,
+        0,
+        0,
+        1,
+        0,
+        0,
+        5,
+        0,
+        w!("Microsoft YaHei UI"),
+    )
 }
 
 unsafe extern "system" fn edit_input_proc(
@@ -3503,183 +3697,49 @@ unsafe extern "system" fn edit_input_proc(
     _: usize,
 ) -> isize {
     let parent = GetParent(w);
-    let ptr = GetWindowLongPtrW(parent, GWLP_USERDATA) as *mut EditState;
+    let Some(d) = Dialog::<EditState>::from_hwnd(parent) else {
+        return DefSubclassProc(w, m, wp, lp);
+    };
     match m {
-        WM_IME_STARTCOMPOSITION => {
-            if !ptr.is_null() {
-                (*ptr).ime_composing = true;
+        WM_IME_STARTCOMPOSITION | WM_IME_ENDCOMPOSITION => {
+            if let Ok(mut st) = d.body.try_borrow_mut() {
+                st.ime_composing = m == WM_IME_STARTCOMPOSITION;
             }
-        }
-        WM_IME_ENDCOMPOSITION => {
-            if !ptr.is_null() {
-                (*ptr).ime_composing = false;
-            }
-        }
-        WM_KEYDOWN if wp as u16 == VK_RETURN => {
-            if !ptr.is_null() && (*ptr).ime_composing {
-                return DefSubclassProc(w, m, wp, lp);
-            }
-            PostMessageW(parent, WM_COMMAND, IDOK as usize, 0);
-            return 0;
-        }
-        WM_KEYDOWN if wp as u16 == VK_ESCAPE => {
-            PostMessageW(parent, WM_COMMAND, IDCANCEL as usize, 0);
-            return 0;
         }
         WM_SETFOCUS | WM_KILLFOCUS => {
-            if !ptr.is_null() {
-                (*ptr).edit_focused = m == WM_SETFOCUS;
-                InvalidateRect(parent, null(), 0);
+            if m == WM_SETFOCUS {
+                d.input_focus();
+            }
+            if let Ok(mut st) = d.body.try_borrow_mut() {
+                st.edit_focused = m == WM_SETFOCUS;
+            }
+            InvalidateRect(parent, null(), 0);
+        }
+        WM_KEYDOWN | WM_CHAR if matches!(wp as u16, VK_TAB | VK_RETURN | VK_ESCAPE) => {
+            let composing = d.body.try_borrow().map_or(true, |st| st.ime_composing);
+            if !composing {
+                if m == WM_KEYDOWN {
+                    if wp as u16 == VK_TAB {
+                        SendMessageW(parent, WM_KEYDOWN, wp, lp);
+                    } else {
+                        PostMessageW(
+                            parent,
+                            WM_COMMAND,
+                            if wp as u16 == VK_RETURN {
+                                IDOK
+                            } else {
+                                IDCANCEL
+                            } as usize,
+                            0,
+                        );
+                    }
+                }
+                return 0;
             }
         }
         _ => (),
     }
     DefSubclassProc(w, m, wp, lp)
-}
-
-unsafe extern "system" fn edit_dlg_proc(w: HWND, m: u32, wp: usize, lp: isize) -> isize {
-    let ptr = GetWindowLongPtrW(w, GWLP_USERDATA) as *mut EditState;
-    if ptr.is_null() {
-        return DefWindowProcW(w, m, wp, lp);
-    }
-    let st = &mut *ptr;
-    match m {
-        WM_ERASEBKGND => return 1,
-        WM_PAINT => {
-            let mut ps = PAINTSTRUCT::default();
-            let dc = BeginPaint(w, &mut ps);
-            paint_edit(w, dc, st);
-            EndPaint(w, &ps);
-            return 0;
-        }
-        WM_PRINTCLIENT => {
-            paint_edit(w, wp as HDC, st);
-            return 0;
-        }
-        WM_CTLCOLOREDIT => {
-            let p = palette(st.dark);
-            SetTextColor(wp as HDC, colorref(p.ink));
-            SetBkColor(wp as HDC, colorref(p.muted));
-            return st.input_brush as isize;
-        }
-        WM_NCHITTEST => {
-            let mut pt = POINT {
-                x: (lp & 0xffff) as i16 as i32,
-                y: ((lp >> 16) & 0xffff) as i16 as i32,
-            };
-            ScreenToClient(w, &mut pt);
-            let dpi = GetDpiForWindow(w).max(96) as f32;
-            let (dx, dy) = (pt.x as f32 * 96.0 / dpi, pt.y as f32 * 96.0 / dpi);
-            if dy < 58.0 && edit_hit(dx, dy) == 0 {
-                return HTCAPTION as isize;
-            }
-            return HTCLIENT as isize;
-        }
-        WM_MOUSEMOVE => {
-            let mut ev = TRACKMOUSEEVENT {
-                cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
-                dwFlags: TME_LEAVE,
-                hwndTrack: w,
-                dwHoverTime: 0,
-            };
-            TrackMouseEvent(&mut ev);
-            let dpi = GetDpiForWindow(w).max(96) as f32;
-            let dx = (lp & 0xffff) as i16 as f32 * 96.0 / dpi;
-            let dy = ((lp >> 16) as i16 as f32) * 96.0 / dpi;
-            let hit = edit_hit(dx, dy);
-            if st.hover != hit {
-                st.hover = hit;
-                InvalidateRect(w, null(), 0);
-            }
-            return 0;
-        }
-        WM_MOUSELEAVE => {
-            if st.hover != 0 {
-                st.hover = 0;
-                InvalidateRect(w, null(), 0);
-            }
-            return 0;
-        }
-        WM_LBUTTONUP => {
-            let dpi = GetDpiForWindow(w).max(96) as f32;
-            let dx = (lp & 0xffff) as i16 as f32 * 96.0 / dpi;
-            let dy = ((lp >> 16) as i16 as f32) * 96.0 / dpi;
-            match edit_hit(dx, dy) {
-                1 | 2 => {
-                    st.done = true;
-                    PostMessageW(w, WM_NULL, 0, 0);
-                }
-                3 => commit_edit(w, st),
-                4 => reset_to_wechat(w, st),
-                5 => {
-                    st.mode = desktop::BadgeMode::Account;
-                    InvalidateRect(w, null(), 0);
-                }
-                6 => {
-                    st.mode = desktop::BadgeMode::Initial;
-                    InvalidateRect(w, null(), 0);
-                }
-                8 => {
-                    if st.avatar_path.is_none() {
-                        if let Some(path) = desktop::pick_avatar_file(w) {
-                            st.avatar_path = Some(path);
-                            st.mode = desktop::BadgeMode::Local;
-                        }
-                    } else {
-                        st.mode = desktop::BadgeMode::Local;
-                    }
-                    InvalidateRect(w, null(), 0);
-                }
-                7 => {
-                    if let Some(path) = desktop::pick_avatar_file(w) {
-                        st.avatar_path = Some(path);
-                        st.mode = desktop::BadgeMode::Local;
-                        InvalidateRect(w, null(), 0);
-                    }
-                }
-                t @ 10..=15 => {
-                    st.tone = (t - 10) as usize;
-                    // 手选色盘时同步切到「备注首字」
-                    st.mode = desktop::BadgeMode::Initial;
-                    InvalidateRect(w, null(), 0);
-                }
-                _ => (),
-            }
-            return 0;
-        }
-        WM_COMMAND => match wp as u16 {
-            x if x == IDOK as u16 => {
-                commit_edit(w, st);
-                return 0;
-            }
-            x if x == IDCANCEL as u16 => {
-                st.done = true;
-                PostMessageW(w, WM_NULL, 0, 0);
-                return 0;
-            }
-            x if x == 104 => {
-                reset_to_wechat(w, st);
-                return 0;
-            }
-            _ => (),
-        },
-        WM_KEYDOWN if wp as u16 == VK_RETURN => {
-            commit_edit(w, st);
-            return 0;
-        }
-        WM_KEYDOWN if wp as u16 == VK_ESCAPE => {
-            st.done = true;
-            PostMessageW(w, WM_NULL, 0, 0);
-            return 0;
-        }
-        WM_CLOSE => {
-            st.done = true;
-            PostMessageW(w, WM_NULL, 0, 0);
-            return 0;
-        }
-        _ => (),
-    }
-    DefWindowProcW(w, m, wp, lp)
 }
 
 pub unsafe fn show_edit_account(
@@ -3698,7 +3758,7 @@ pub unsafe fn show_edit_account(
     let cls = w!("WeDock.Rename");
     let wc = WNDCLASSW {
         hInstance: module,
-        lpfnWndProc: Some(edit_dlg_proc),
+        lpfnWndProc: Some(Dialog::<EditState>::proc),
         lpszClassName: cls,
         hCursor: LoadCursorW(null_mut(), IDC_ARROW),
         ..Default::default()
@@ -3722,22 +3782,7 @@ pub unsafe fn show_edit_account(
         },
     );
     let p = palette(dark);
-    let font = CreateFontW(
-        -px(15),
-        0,
-        0,
-        0,
-        400,
-        0,
-        0,
-        0,
-        1,
-        0,
-        0,
-        5,
-        0,
-        w!("Microsoft YaHei UI"),
-    );
+    let font = edit_font(dpi);
     let mut state = EditState {
         dark,
         original_note: value.to_owned(),
@@ -3793,14 +3838,15 @@ pub unsafe fn show_edit_account(
     SendMessageW(edit, EM_SETLIMITTEXT, 128, 0);
     SendMessageW(edit, EM_SETSEL_MSG, 0, -1);
     SetWindowSubclass(edit, Some(edit_input_proc), 1, 0);
-    SetWindowLongPtrW(dlg, GWLP_USERDATA, (&mut state as *mut EditState) as isize);
+    let state = Dialog::new(state);
+    state.bind(dlg);
     apply_rounded_window(dlg, dark, p);
     EnableWindow(host, 0);
     ShowWindow(dlg, SW_SHOW);
     SetForegroundWindow(dlg);
     SetFocus(edit);
     let mut msg = MSG::default();
-    while !state.done && IsWindow(dlg) != 0 && crate::modal_message(&mut msg) {
+    while state.running(|s| s.done) && IsWindow(dlg) != 0 && crate::modal_message(&mut msg) {
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
@@ -3810,6 +3856,7 @@ pub unsafe fn show_edit_account(
         DestroyWindow(dlg);
     }
     SetForegroundWindow(host);
+    let mut state = state.body.into_inner();
     state.accepted.then(|| EditResult {
         note: std::mem::take(&mut state.value),
         tone: state.tone,
@@ -3821,6 +3868,8 @@ pub unsafe fn show_edit_account(
 #[test]
 fn note_validation_rules() {
     // When only changing an avatar, a custom note is not required.
+    assert!(validate_note("", "新\n账号").is_err());
+    assert!(validate_note("", "备注\0").is_err());
     assert_eq!(validate_note("", "   ").unwrap(), "");
     assert_eq!(validate_note("工作微信", "").unwrap(), "");
     assert_eq!(validate_note("", " 工作微信 ").unwrap(), "工作微信");
@@ -3839,6 +3888,20 @@ fn note_validation_rules() {
 }
 
 #[test]
+fn detached_and_failed_accounts_keep_status_without_badges() {
+    let mut c = crate::test_client(2);
+    c.count = 3;
+    for (failure, expected) in [(None, "微信 · 独立窗口"), (Some("test"), "微信 · 接入失败")]
+    {
+        c.failed = failure;
+        let row = ItemView::from(&c);
+        assert_eq!(row.status, expected);
+        assert!(!row.unread);
+        assert_eq!(row.count, 0);
+    }
+}
+
+#[test]
 fn badge_fallback_prefers_manual_note_then_nickname_then_number() {
     assert_eq!(badge_text("工作", Some("Alice"), 2), "工");
     assert_eq!(badge_text("", Some("alice"), 2), "A");
@@ -3847,13 +3910,42 @@ fn badge_fallback_prefers_manual_note_then_nickname_then_number() {
 }
 
 #[test]
+fn local_avatar_size_and_corrupt_file() {
+    let path = std::env::temp_dir().join(format!("wedock-{}-image.png", std::process::id()));
+    let name = path.to_str().unwrap();
+    std::fs::write(&path, ICON_APP_PNG).unwrap();
+    unsafe {
+        let data = load_circular_avatar_bgra(name, 64).unwrap();
+        assert_eq!(data.len(), 64 * 64 * 4);
+        assert_eq!(data[3], 0);
+        assert!(data[(32 * 64 + 32) * 4 + 3] > 0);
+        assert!(load_circular_avatar_bgra(name, 257).is_none());
+        let AvatarLoad::Loaded(stamp, _) = load_if_changed(name, 64, None) else {
+            panic!("PNG not loaded")
+        };
+        assert!(matches!(
+            load_if_changed(name, 64, Some(stamp)),
+            AvatarLoad::Unchanged
+        ));
+        std::fs::write(&path, b"broken").unwrap();
+        assert!(matches!(
+            load_if_changed(name, 64, Some(stamp)),
+            AvatarLoad::Invalid
+        ));
+        assert!(load_circular_avatar_bgra(name, 64).is_none());
+    }
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
 fn embedded_official_icons_decode_cleanly() {
     unsafe {
         let (w, h, bytes) = cached_app_icon().expect("app icon PNG failed to decode");
         assert!(*w >= 64 && *h >= 64, "app icon too small: {w}x{h}");
         assert_eq!(bytes.len(), (*w * *h * 4) as usize);
-        let has_transparent = bytes.chunks_exact(4).any(|px| px[3] == 0);
-        let has_opaque = bytes.chunks_exact(4).any(|px| px[3] > 200);
+        let (pixels, _) = bytes.as_chunks::<4>();
+        let has_transparent = pixels.iter().any(|px| px[3] == 0);
+        let has_opaque = pixels.iter().any(|px| px[3] > 200);
         assert!(
             has_transparent && has_opaque,
             "app icon missing expected alpha channel"
@@ -3900,16 +3992,15 @@ fn embedded_official_icons_decode_cleanly() {
         assert!(!dib.is_null() && !ptr.is_null());
         let old = SelectObject(dc, dib as _);
         let mut av = vec![0u8; 80 * 80 * 4];
-        for px in av.chunks_exact_mut(4) {
+        for px in av.as_chunks_mut::<4>().0 {
             px[0] = 20;
             px[1] = 220;
             px[2] = 40;
             px[3] = 255;
         }
         av[(30 * 80 + 30) * 4 + 1] = 80;
-        let arc_av = std::sync::Arc::new(
-            client::extract_avatar(&av, 80, 80, 0, 0, 80, 80, Kind::WeChat).unwrap(),
-        );
+        let arc_av =
+            std::sync::Arc::new(client::extract_avatar(&av, 80, 80, 0, 0, 80, 80).unwrap());
         assert!(canvas.begin(
             dc,
             RECT {
@@ -3945,9 +4036,7 @@ fn embedded_official_icons_decode_cleanly() {
             canvas.mem_avatars.values().next().unwrap().0.strong_count(),
             0
         );
-        let next = std::sync::Arc::new(
-            client::extract_avatar(&av, 80, 80, 0, 0, 80, 80, Kind::WeChat).unwrap(),
-        );
+        let next = std::sync::Arc::new(client::extract_avatar(&av, 80, 80, 0, 0, 80, 80).unwrap());
         let fresh = canvas.mem_avatar_bitmap(&next, 40.0).unwrap();
         assert_ne!(fresh, bmp);
         assert_eq!(canvas.mem_avatars.len(), 1);
