@@ -1,4 +1,4 @@
-//! cargo test --release --locked --offline --test desktop bench::two_wechat -- --ignored --exact --nocapture --test-threads=1
+//! cargo test --release --locked --offline --features desktop-tests --test desktop bench::two_wechat -- --ignored --nocapture --test-threads=1
 //! Isolated desktop: measure the host process only, not GPU presentation or the mocks.
 use super::*;
 use windows_sys::Win32::System::ProcessStatus::{
@@ -202,4 +202,65 @@ fn two_wechat() {
             fs::remove_file(settings).unwrap();
         });
     }
+}
+
+#[test]
+#[ignore = "hardware renderer idle regression; runs on an isolated desktop"]
+fn two_wechat_hw_compat() {
+    test_desktop("perf-hw", |exe, mock, label| unsafe {
+        let a = spawn(mock, "--exact mock_window", label);
+        let b = spawn(mock, "--exact mock_window", label);
+        let mocks = [
+            find(&a, w!("Qt51514QWindowIcon")),
+            find(&b, w!("Qt51514QWindowIcon")),
+        ];
+        for wx in mocks {
+            send(wx, MOCK_SESSIONS, 4, 0);
+        }
+        let app = spawn(exe, "", label);
+        let host = ready(&app, exe, mocks);
+        for wx in mocks {
+            assert_ne!(
+                SetPropW(GetParent(wx), w!("WeDock.Test.Prints"), 1 as HANDLE),
+                0
+            );
+            assert_eq!(send(wx, MOCK_SUB_RENDER, 3, 0), 0);
+        }
+        let prints = |w| GetPropW(GetParent(w), w!("WeDock.Test.Prints")) as usize;
+        for visible in [true, false] {
+            if !visible {
+                ShowWindowAsync(host, SW_HIDE);
+            }
+            let isolated = if visible { 1 } else { 2 };
+            wait_for("private surfaces", || {
+                mocks
+                    .iter()
+                    .filter(|&&w| GetAncestor(w, GA_ROOT) != host)
+                    .count()
+                    == isolated
+            });
+            thread::sleep(Duration::from_secs(2));
+            let before = mocks.map(prints);
+            let ticks = cpu_ticks(&app);
+            let start = Instant::now();
+            thread::sleep(Duration::from_secs(5));
+            let cpu = cpu_percent(cpu_ticks(&app) - ticks, start.elapsed());
+            let frames = [0, 1].map(|i| prints(mocks[i]) - before[i]);
+            println!(
+                "BENCH hw visible={visible} single_core_pct={cpu:.3} print_calls_5s={frames:?}"
+            );
+            for (i, w) in mocks.into_iter().enumerate() {
+                if GetAncestor(w, GA_ROOT) == host {
+                    assert_eq!(frames[i], 0, "never print the active pane");
+                } else {
+                    assert!(
+                        (1..=15).contains(&frames[i]),
+                        "unexpected idle polling: {frames:?}"
+                    );
+                }
+            }
+        }
+        send(host, WM_COMMAND, 202, 0);
+        assert_eq!(WaitForSingleObject(app.0.hProcess, 4000), WAIT_OBJECT_0);
+    });
 }

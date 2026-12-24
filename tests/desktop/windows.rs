@@ -215,6 +215,42 @@ fn stage2_frameless_layout_hittest_and_controls() {
 }
 
 #[test]
+#[ignore = "requires cargo build --release without the desktop-tests feature"]
+fn production_manifest_and_diagnostics() {
+    use windows_sys::Win32::System::LibraryLoader::{
+        FindResourceW, LoadLibraryExW, LOAD_LIBRARY_AS_DATAFILE,
+    };
+    test_desktop("production", |exe, _, label| unsafe {
+        let original = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/release/WeDock.exe");
+        fs::copy(original, exe).unwrap();
+        let module = LoadLibraryExW(
+            utf(&exe.to_string_lossy()).as_ptr(),
+            null_mut(),
+            LOAD_LIBRARY_AS_DATAFILE,
+        );
+        assert!(!module.is_null());
+        assert!(
+            !FindResourceW(module, 1usize as _, 24usize as _).is_null(),
+            "missing RT_MANIFEST"
+        );
+        assert!(
+            FindResourceW(module, 102usize as _, 5usize as _).is_null(),
+            "obsolete dialog resource"
+        );
+        windows_sys::Win32::Foundation::FreeLibrary(module);
+        let app = spawn(exe, "", label);
+        let host = find(&app, w!("WeDock.Host"));
+        wait_for("production host", || IsWindowVisible(host) != 0);
+        // In the diagnostic build this query always returns a positive sidebar width.
+        assert_eq!(send(host, QUERY_STATE, 5, 0), 0);
+        assert_eq!(send(host, QUERY_ITEM_CHAR, 0, 0), 0);
+        assert_eq!(send(host, WM_APP + 2, 0, 7), 0);
+        send(host, WM_COMMAND, 202, 0);
+        assert_eq!(WaitForSingleObject(app.0.hProcess, 4000), WAIT_OBJECT_0);
+    });
+}
+
+#[test]
 fn stage3_rail_interactions_hover_edit_keyboard_and_theme() {
     test_desktop("stage3-rail", |exe, mock, label| unsafe {
         let wx1_proc = spawn(mock, "--exact mock_window", label);
@@ -258,9 +294,12 @@ fn stage3_rail_interactions_hover_edit_keyboard_and_theme() {
         // 2) 收起态悬停账号弹出无焦点身份提示卡（WeDock.HoverCard），绝不夺焦点
         send(host, WM_COMMAND, 111, 0); // 收起
         let acc0 = hit_pt(host, 1, 0);
-        send(host, WM_MOUSEMOVE, 0, acc0);
+        assert!(acc0 >= 0);
         let mut tip = null_mut();
         wait_for("collapsed hover card visible", || {
+            // Simulate sustained hover. TrackMouseEvent may post WM_MOUSELEAVE
+            // immediately on a non-input desktop without a physical pointer.
+            send(host, WM_MOUSEMOVE, 0, acc0);
             tip = FindWindowW(w!("WeDock.HoverCard"), null());
             !tip.is_null() && IsWindowVisible(tip) != 0
         });
@@ -440,6 +479,7 @@ fn stage4_settings_manage_add_shortcuts_and_popup_safety() {
         });
         // 点击第 0 行（此时应为 wx2）的「弹出」按钮 (dip ~344, ~117)，确认弹出的是 wx2 而不串号！
         let pop_lp = (((px(117) as u16) as isize) << 16) | ((px(344) as u16) as isize);
+        send(manage_dlg, WM_LBUTTONDOWN, 0, pop_lp);
         send(manage_dlg, WM_LBUTTONUP, 0, pop_lp);
         wait_for("remaining wx2 popped cleanly from manage dialog", || {
             GetParent(wx2).is_null()
@@ -468,6 +508,7 @@ fn stage4_settings_manage_add_shortcuts_and_popup_safety() {
         });
         frame(set_dlg, "stage4_settings_dark");
         let exit_lp = (((px(583) as u16) as isize) << 16) | ((px(64) as u16) as isize);
+        PostMessageW(set_dlg, WM_LBUTTONDOWN, 0, exit_lp);
         PostMessageW(set_dlg, WM_LBUTTONUP, 0, exit_lp);
         let mut confirm_dlg = null_mut();
         wait_for("exit confirm dialog", || {
@@ -561,12 +602,14 @@ fn stage7_updater_reattach_cleanup_and_settings_toggle() {
         assert_eq!(sr.bottom - sr.top, px(622));
 
         let toggle_lp = (((px(371) as u16) as isize) << 16) | ((px(380) as u16) as isize);
+        send(set_dlg, WM_LBUTTONDOWN, 0, toggle_lp);
         send(set_dlg, WM_LBUTTONUP, 0, toggle_lp);
         wait_for("auto_check_update saved true", || {
             fs::read_to_string(&config)
                 .ok()
                 .is_some_and(|s| s.contains("\"auto_check_update\": true"))
         });
+        send(set_dlg, WM_LBUTTONDOWN, 0, toggle_lp);
         send(set_dlg, WM_LBUTTONUP, 0, toggle_lp);
         wait_for("auto_check_update saved false", || {
             fs::read_to_string(&config)

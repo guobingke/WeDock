@@ -14,6 +14,7 @@ unsafe fn click_dip(dialog: HWND, x: i32, y: i32) {
     let px = |v| ((v * dpi + 48) / 96) as isize;
     let point = px(x) | (px(y) << 16);
     send(dialog, WM_MOUSEMOVE, 0, point);
+    send(dialog, WM_LBUTTONDOWN, 0, point);
     send(dialog, WM_LBUTTONUP, 0, point);
 }
 
@@ -101,6 +102,9 @@ fn settings_manage_round_trip_and_batch_attach() {
         wait_for("one attached", || {
             (GetAncestor(a, GA_ROOT) == host) ^ (GetAncestor(b, GA_ROOT) == host)
         });
+        wait_for("manage keeps keyboard focus after attach", || {
+            focus(manage) == manage
+        });
         click_dip(manage, 340, 363);
         let add = owned_dialog(host, w!("WeDock.Add"));
         send(add, WM_KEYDOWN, VK_ESCAPE as usize, 0);
@@ -111,6 +115,9 @@ fn settings_manage_round_trip_and_batch_attach() {
         click_dip(manage, 310, 417);
         wait_for("remaining candidates attached", || {
             GetAncestor(a, GA_ROOT) == host && GetAncestor(b, GA_ROOT) == host
+        });
+        wait_for("manage keeps keyboard focus after batch attach", || {
+            focus(manage) == manage
         });
         click_dip(manage, 200, 417);
         let settings = owned_dialog(host, w!("WeDock.Settings"));

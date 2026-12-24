@@ -74,7 +74,7 @@ unsafe extern "system" fn mock_wx_cell_proc(w: HWND, m: u32, wp: usize, lp: isiz
     DefWindowProcW(w, m, wp, lp)
 }
 
-unsafe fn paint_mock_badge(w: HWND, dc: HDC, has_dot: bool) {
+unsafe fn paint_mock_badge(w: HWND, dc: HDC, count: usize) {
     let mut r = RECT::default();
     GetClientRect(w, &mut r);
     FillRect(dc, &r, GetStockObject(WHITE_BRUSH));
@@ -93,10 +93,54 @@ unsafe fn paint_mock_badge(w: HWND, dc: HDC, has_dot: bool) {
         );
         DeleteObject(brush);
     };
-    if has_dot {
-        paint(37, 76, 0x5151fa);
+    if count == 99 {
+        paint(37, 91, 0x5151fa);
+    } else if count > 0 {
+        let text = if count > 99 {
+            "99+".into()
+        } else {
+            count.to_string()
+        };
+        let padding = 4 * (text.len() as i32 - 1);
+        let mut rect = RECT {
+            left: px(30 - padding),
+            top: px(90),
+            right: px(46 + padding),
+            bottom: px(106),
+        };
+        let red = CreateSolidBrush(0x5151fa);
+        FillRect(dc, &rect, red);
+        DeleteObject(red);
+        let font = CreateFontW(
+            -px(12),
+            0,
+            0,
+            0,
+            600,
+            0,
+            0,
+            0,
+            1,
+            0,
+            0,
+            4,
+            0,
+            w!("Segoe UI"),
+        );
+        let old = SelectObject(dc, font);
+        SetBkMode(dc, TRANSPARENT as i32);
+        SetTextColor(dc, 0xffffff);
+        DrawTextW(
+            dc,
+            utf(&text).as_ptr(),
+            -1,
+            &mut rect,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+        );
+        SelectObject(dc, old);
+        DeleteObject(font);
     }
-    paint(29, 94, 0x303030);
+    paint(24, 108, 0x303030);
 }
 
 unsafe fn paint_mock_avatar(w: HWND, dc: HDC) {
@@ -129,12 +173,12 @@ unsafe fn paint_mock_avatar(w: HWND, dc: HDC) {
 
 unsafe extern "system" fn mock_sub_proc(w: HWND, m: u32, wp: usize, lp: isize) -> isize {
     let parent = GetParent(w);
-    let has_dot = !parent.is_null() && GetWindowLongPtrW(parent, GWLP_USERDATA) != 0;
+    let count = GetWindowLongPtrW(parent, GWLP_USERDATA) as usize;
     match m {
         WM_PAINT => {
             let mut ps = PAINTSTRUCT::default();
             let dc = BeginPaint(w, &mut ps);
-            paint_mock_badge(w, dc, has_dot);
+            paint_mock_badge(w, dc, count);
             paint_mock_avatar(parent, dc);
             EndPaint(w, &ps);
             0
@@ -144,7 +188,7 @@ unsafe extern "system" fn mock_sub_proc(w: HWND, m: u32, wp: usize, lp: isize) -
                 SetPropW(parent, w!("WEDOCK_PRINT_SEEN"), 1 as HANDLE);
             }
             if GetWindowLongPtrW(w, GWLP_USERDATA) == 0 {
-                paint_mock_badge(w, wp as HDC, has_dot);
+                paint_mock_badge(w, wp as HDC, count);
                 paint_mock_avatar(parent, wp as HDC);
             }
             0
@@ -373,7 +417,7 @@ unsafe extern "system" fn mock_proc(w: HWND, m: u32, wp: usize, lp: isize) -> is
                 FillRect(dc, &r, GetStockObject(BLACK_BRUSH));
                 return 0;
             }
-            paint_mock_badge(w, dc, GetWindowLongPtrW(w, GWLP_USERDATA) != 0);
+            paint_mock_badge(w, dc, GetWindowLongPtrW(w, GWLP_USERDATA) as usize);
             paint_mock_avatar(w, dc);
             if GetPropW(w, w!("WEDOCK_WX_CLICK")) as usize != 0 {
                 // 按与真实微信 4.x 会话列表相同的客户区坐标绘制：第 0/1 行 8x8 纯小红点，第 2 行 16x16 红底白字「1」。

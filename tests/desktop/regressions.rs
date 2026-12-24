@@ -97,6 +97,82 @@ fn invalid_config_survives_close_and_exit() {
 }
 
 #[test]
+fn emergency_destroy_restores_active_and_parked_clients() {
+    test_desktop("emergency", |exe, mock, label| unsafe {
+        let a = spawn(mock, "--exact mock_window", label);
+        let b = spawn(mock, "--exact mock_window", label);
+        let windows = [
+            find(&a, w!("Qt51514QWindowIcon")),
+            find(&b, w!("Qt51514QWindowIcon")),
+        ];
+        let app = spawn(exe, "", label);
+        let host = find(&app, w!("WeDock.Host"));
+        wait_for("both applications embedded", || {
+            windows.iter().all(|&w| GetAncestor(w, GA_ROOT) == host)
+        });
+        let inactive = windows.into_iter().find(|&w| !in_host(host, w)).unwrap();
+        send(inactive, MOCK_SUB_RENDER, 3, 0);
+        wait_for("offscreen surface", || {
+            GetAncestor(inactive, GA_ROOT) != host
+        });
+        send(host, WM_DESTROY, 0, 0);
+        assert_eq!(WaitForSingleObject(app.0.hProcess, 4000), WAIT_OBJECT_0);
+        for w in windows {
+            assert_eq!(GetAncestor(w, GA_ROOT), w);
+            assert_ne!(IsWindowVisible(w), 0);
+            assert_eq!(GetWindowLongW(w, GWL_STYLE) as u32 & WS_CHILD, 0);
+        }
+    });
+}
+
+#[test]
+fn session_end_restores_responsive_clients_despite_stalled_renderer() {
+    with_pair("end-session", |host, a, b| unsafe {
+        send(b, MOCK_SUB_RENDER, 3, 0);
+        wait_for("B parked", || GetAncestor(b, GA_ROOT) != host);
+        PostMessageW(b, MOCK_STALL, 0, 0);
+        wait_for("B message pump stalled", || {
+            !GetPropW(b, w!("WEDOCK_STALLED")).is_null() && IsHungAppWindow(b) != 0
+        });
+        let mut result = 0;
+        let tick = SendMessageTimeoutW(host, WM_TIMER, 2, 0, SMTO_NORMAL, 500, &mut result);
+        let switched = SendMessageTimeoutW(host, WM_APP + 4, 1, 0, SMTO_NORMAL, 500, &mut result);
+        let stayed_parked = GetAncestor(b, GA_ROOT) != host;
+        let sent = SendMessageTimeoutW(host, WM_ENDSESSION, 1, 0, SMTO_NORMAL, 1000, &mut result);
+        let restored = GetAncestor(a, GA_ROOT) == a && IsWindowVisible(a) != 0;
+        RemovePropW(b, w!("WEDOCK_STALLED"));
+        assert_ne!(tick, 0, "host blocked waiting for a parked renderer");
+        assert_ne!(switched, 0, "switching waited for a stalled renderer");
+        assert!(stayed_parked, "a stalled renderer must not be reparented");
+        assert_ne!(sent, 0, "host blocked waiting for B during session end");
+        assert!(restored, "A was left embedded because B was stalled");
+        wait_for("B message pump recovered", || IsHungAppWindow(b) == 0);
+    });
+}
+
+#[test]
+fn close_button_releases_focus_after_dragging_out() {
+    with_pair("close-cancel", |host, _, _| unsafe {
+        let button = GetDlgItem(host, 118);
+        assert!(!button.is_null());
+        send(button, WM_MOUSEMOVE, 0, 0x00080008);
+        send(button, WM_LBUTTONDOWN, 1, 0x00080008);
+        send(button, WM_MOUSEMOVE, 1, -1);
+        send(button, WM_LBUTTONUP, 0, -1);
+        let mut gui = GUITHREADINFO {
+            cbSize: size_of::<GUITHREADINFO>() as _,
+            ..Default::default()
+        };
+        assert_ne!(
+            GetGUIThreadInfo(GetWindowThreadProcessId(host, null_mut()), &mut gui),
+            0
+        );
+        assert_ne!(gui.hwndFocus, button);
+        assert_ne!(IsWindowVisible(host), 0);
+    });
+}
+
+#[test]
 fn exit_refuses_stalled_client_without_detaching_others_then_recovers() {
     with_pair("stalled", |host, a, b| unsafe {
         PostMessageW(b, MOCK_STALL, 0, 0);

@@ -41,6 +41,7 @@ fn rail_pin_edit_filter_and_theme_keep_the_correct_account() {
         let name = item_name(host, 1);
         let menu = menu_for(host, 1);
         // Third action after the 56 DIP identity header: move to front.
+        send(menu, WM_LBUTTONDOWN, 0, point(menu, 90, 152));
         send(menu, WM_LBUTTONUP, 0, point(menu, 90, 152));
         wait_for("pin without switching accounts", || {
             IsWindow(menu) == 0 && guest(0) == pinned && guest(active_idx(host)) == original
@@ -63,8 +64,10 @@ fn rail_pin_edit_filter_and_theme_keep_the_correct_account() {
         for (x, y) in [(70, 194), (180, 194), (145, 236)] {
             let pt = point(dlg, x, y);
             send(dlg, WM_MOUSEMOVE, 0, pt);
+            send(dlg, WM_LBUTTONDOWN, 0, pt);
             send(dlg, WM_LBUTTONUP, 0, pt);
         }
+        send(dlg, WM_LBUTTONDOWN, 0, point(dlg, 330, 332));
         send(dlg, WM_LBUTTONUP, 0, point(dlg, 330, 332));
         wait_for("initial saved on pinned guest", || {
             IsWindow(dlg) == 0 && item_name(host, 0) == "项目组"
